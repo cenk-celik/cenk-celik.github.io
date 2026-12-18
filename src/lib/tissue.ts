@@ -1,12 +1,25 @@
 /**
- * Tissue animation: a Voronoi "tissue section" whose cells occupy one of four
- * generic tumour cell states and switch between them over time (plasticity).
+ * Tissue animation: a living tissue section seen down a microscope.
  *
- *  - hero   : a tissue blob on the right of the viewport, with wandering immune cells
- *  - banner : a wide strip of cells fading in from the right, used behind page titles
+ * Cells are a Voronoi tessellation, but drawn and simulated as cells rather
+ * than polygons:
+ *   - each has a soft rounded membrane, a cytoplasm and a nucleus;
+ *   - the sheet behaves as packed tissue: every cell eases towards the centre
+ *     of the space its neighbours leave it, so the whole sheet rearranges
+ *     when something changes;
+ *   - cells divide (the nucleus condenses and brightens, then the cell splits
+ *     in two and the neighbours make room), which slowly pushes the tissue
+ *     outwards; cells that drift past the faded edge are dropped unseen;
+ *   - each cell occupies one of four generic tumour cell states and switches
+ *     between them over time (plasticity); the cursor perturbs nearby cells.
  *
- * The cursor perturbs nearby cells: they hop to a different state for a few
- * seconds, then relax back to whatever the drifting state field says.
+ * Around that sits the "camera": a slow drift and zoom, out-of-focus cells
+ * deeper in the tissue, a soft glow on dark backgrounds, and immune cells
+ * crawling across the section.
+ *
+ *  - hero   : a tissue blob on the right of the viewport
+ *  - banner : a wide strip of tissue fading in from the right, behind page titles
+ *
  * State colours come from the --state-1..4 CSS tokens, so light/dark just works.
  */
 import { Delaunay } from 'd3-delaunay';
@@ -15,12 +28,19 @@ export type TissueMode = 'hero' | 'banner';
 type RGB = [number, number, number];
 
 interface Cell {
-  hx: number; hy: number; x: number; y: number;
-  ph: number; sp: number;
-  st: number; ov: number; ovT: number; ring: number;
-  c: RGB;
+  hx: number; hy: number;        // home position (simulated)
+  x: number; y: number;          // drawn position (home + tissue sway)
+  st: number;                    // current state 0..3
+  ov: number; ovT: number;       // state forced by the cursor, and time left on it
+  ring: number;                  // membrane flash after a state switch
+  c: RGB;                        // displayed colour, eases towards the state colour
+  nx: number; ny: number;        // nucleus offset within the cell (-1..1)
+  na: number; ns: number;        // nucleus angle and size factor
+  mit: number;                   // mitotic glow 0..1
+  divT: number;                  // countdown to division (0 = not dividing)
 }
-interface Immune { x: number; y: number; a: number; v: number }
+interface Immune { x: number; y: number; a: number; v: number; ph: number }
+interface Bokeh { x: number; y: number; r: number; st: number; ph: number; sp: number }
 
 const NSTATES = 4;
 
@@ -46,16 +66,16 @@ function vnoise(x: number, y: number) {
 }
 function stateField(x: number, y: number, t: number) {
   const f = vnoise(x * 0.006 + 10 + t * 0.014, y * 0.006 + 10 - t * 0.011) * 0.7 + vnoise(x * 0.02, y * 0.02) * 0.3;
-  return Math.min(0.999, Math.max(0, (f - 0.3) * 2.4));
+  return f;
 }
-// Thresholds on the state field, tuned so the tissue is mostly purple (~43%),
-// then cyan (~31%), red (~16%) and least yellow (~10%). Field order is
-// yellow < red < purple < cyan, so neighbouring territories follow that gradient.
-const STATE_THRESHOLDS = [0.005, 0.25, 0.72];
-const stateAt = (x: number, y: number, t: number) => {
-  const f = stateField(x, y, t);
+// Share of the visible tissue in each state: mostly purple, then cyan, red and
+// least yellow. Field order is yellow < red < purple < cyan, so neighbouring
+// territories follow that gradient. The cut points on the field are re-derived
+// from the cells on screen as the field drifts, so these shares hold over time.
+const STATE_SHARES = [0.1, 0.16, 0.43, 0.31];
+const stateFor = (f: number, th: number[]) => {
   let st = 0;
-  while (st < STATE_THRESHOLDS.length && f >= STATE_THRESHOLDS[st]) st++;
+  while (st < th.length && f >= th[st]) st++;
   return st;
 };
 
@@ -67,16 +87,21 @@ function parseColour(v: string, fallback: RGB): RGB {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 const mix = (a: RGB, b: RGB, t: number): RGB => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const rgba = (c: RGB, a: number) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+const WHITE: RGB = [255, 250, 244];
+const BLACK: RGB = [18, 14, 12];
 
 function readPalette() {
   const cs = getComputedStyle(document.documentElement);
-  const fallback: RGB[] = [[223, 191, 84], [216, 83, 100], [105, 77, 151], [119, 189, 219]];
+  const fallback: RGB[] = [[195, 160, 113], [152, 85, 88], [104, 94, 170], [79, 179, 201]];
   return {
     states: fallback.map((f, i) => parseColour(cs.getPropertyValue(`--state-${i + 1}`), f)),
-    text: cs.getPropertyValue('--color-text').trim() || '#ece7e2',
-    accent: cs.getPropertyValue('--color-accent').trim() || '#d98a6c',
+    text: parseColour(cs.getPropertyValue('--color-text'), [236, 231, 226]),
+    light: document.documentElement.getAttribute('data-theme') === 'light',
   };
 }
+
+const sstep = (v: number) => { const t = Math.min(1, Math.max(0, v)); return t * t * (3 - 2 * t); };
 
 // ---- main ---------------------------------------------------------------
 export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'): () => void {
@@ -85,53 +110,82 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
   if (!ctx) return () => {};
   const g = ctx; // non-null alias for closures
 
+  // small offscreen buffer for the glow pass
+  const glow = document.createElement('canvas');
+  const gg = glow.getContext('2d');
+
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
   let pal = readPalette();
 
-  let W = 0, H = 0, cx = 0, cy = 0, R = 0;
+  let W = 0, H = 0, dpr = 1, cx = 0, cy = 0, R = 0, cellSize = 24, rmax = 14;
   let cells: Cell[] = [];
   let immune: Immune[] = [];
+  let bokeh: Bokeh[] = [];
   let outline: (a: number) => number = () => 1;
   let alphaAt: (x: number, y: number) => number = () => 1;
+  let alive: (x: number, y: number) => boolean = () => true;
+  let bounds: [number, number, number, number] = [0, 0, 1, 1];
   const mouse = { x: -1e4, y: -1e4, on: false };
+  const cam = { s: 1, dx: 0, dy: 0 };
 
   let raf = 0, last = 0, t0 = 0, running = false, onscreen = true;
+  let th = [0.35, 0.42, 0.56], thAge = 1e9;
+
+  /** Re-derive the state cut points so the visible cells split by STATE_SHARES. */
+  function retune(t: number, blend: number) {
+    const f: number[] = [];
+    for (const p of cells) if (alphaAt(p.hx, p.hy) > 0.2) f.push(stateField(p.hx, p.hy, t));
+    if (f.length < 8) return;
+    f.sort((a, b) => a - b);
+    let cum = 0;
+    for (let i = 0; i < th.length; i++) {
+      cum += STATE_SHARES[i];
+      const target = f[Math.min(f.length - 1, Math.floor(cum * f.length))];
+      th[i] += (target - th[i]) * blend;
+    }
+  }
+  const stateAt = (x: number, y: number, t: number) => stateFor(stateField(x, y, t), th);
+
+  const newCell = (hx: number, hy: number, st: number): Cell => ({
+    hx, hy, x: hx, y: hy, st, ov: -1, ovT: 0, ring: 0, c: pal.states[st].slice() as RGB,
+    nx: (Math.random() - 0.5) * 0.5, ny: (Math.random() - 0.5) * 0.5,
+    na: Math.random() * Math.PI, ns: 0.85 + Math.random() * 0.3, mit: 0, divT: 0,
+  });
 
   function build() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
     W = host.clientWidth; H = host.clientHeight;
     if (!W || !H) return;
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    glow.width = Math.max(1, Math.round(W / 8)); glow.height = Math.max(1, Math.round(H / 8));
 
     const narrow = W < 700;
     let inside: (x: number, y: number) => boolean;
-    let cellSize: number;
     let region: [number, number, number, number]; // sampling box
-    let densAt: (x: number, y: number) => number = () => 1;
+    let wanted: number;
 
     if (mode === 'hero') {
       // Narrow screens: text on top, tissue anchored in its own area at the bottom
-      R = narrow ? Math.min(W * 0.4, 150) : Math.min(W * 0.27, H * 0.4);
-      cx = narrow ? W * 0.5 : W * 0.68;
+      const mid = !narrow && W < 1150;   // laptop-ish widths: keep the tissue clear of the text
+      R = narrow ? Math.min(W * 0.4, 150) : Math.min(W * (mid ? 0.24 : 0.27), H * 0.4);
+      cx = narrow ? W * 0.5 : W * (mid ? 0.73 : 0.68);
       cy = narrow ? H - R * 1.15 - 56 : H * 0.5;
+      // tissue outline: noisy radius so it reads as a tumour section, not a disc
       outline = (a) => R * (0.86 + 0.28 * vnoise(Math.cos(a) * 1.3 + 5, Math.sin(a) * 1.3 + 5));
-      inside = (x, y) => Math.hypot(x - cx, y - cy) < outline(Math.atan2(y - cy, x - cx)) * 1.05;
-      alphaAt = (x, y) => {
-        // soft edge: fully opaque inside, easing to nothing towards the rim
-        const rim = Math.hypot(x - cx, y - cy) / outline(Math.atan2(y - cy, x - cx));
-        const t = Math.min(1, Math.max(0, (1.0 - rim) / 0.5));
-        return t * t * (3 - 2 * t);
-      };
-      const target = narrow ? 520 : 1100;
-      cellSize = Math.sqrt((Math.PI * R * R) / target);
+      const rimOf = (x: number, y: number) => Math.hypot(x - cx, y - cy) / outline(Math.atan2(y - cy, x - cx));
+      inside = (x, y) => rimOf(x, y) < 1.05;
+      alive = (x, y) => rimOf(x, y) < 1.14;         // past here a cell is invisible: drop it
+      // soft edge: fully opaque inside, easing to nothing towards the rim
+      alphaAt = (x, y) => sstep((1.0 - rimOf(x, y)) / 0.5);
+      wanted = narrow ? 360 : 680;
+      cellSize = Math.sqrt((Math.PI * R * R) / wanted);
       region = [cx - R * 1.3, cy - R * 1.3, cx + R * 1.3, cy + R * 1.3];
-      densAt = (x, y) => 0.55 + 0.45 * Math.min(1, Math.hypot(x - cx, y - cy) / R);
+      bounds = [cx - R * 1.6, cy - R * 1.6, cx + R * 1.6, cy + R * 1.6];
     } else {
       cx = W / 2; cy = H / 2; R = Math.max(W, H);
       outline = () => R;
-      inside = (x, y) => x > -20 && x < W + 20 && y > -20 && y < H + 20;
-      const sstep = (v: number) => { const t = Math.min(1, Math.max(0, v)); return t * t * (3 - 2 * t); };
+      inside = (x, y) => x > -24 && x < W + 24 && y > -24 && y < H + 24;
+      alive = (x, y) => x > -50 && x < W + 50 && y > -50 && y < H + 50;
       alphaAt = (x, y) => {
         // fade in from the left, and melt into the page at the top, bottom and right edges
         const fx = sstep((x / W - (narrow ? 0.05 : 0.38)) * (narrow ? 1.6 : 2.0));
@@ -139,123 +193,278 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
         const fr = sstep((W - x) / (W * 0.1));
         return fx * fy * fr;
       };
-      cellSize = narrow ? 20 : 24;
-      region = [-20, -20, W + 20, H + 20];
+      cellSize = narrow ? 22 : 27;
+      region = [-24, -24, W + 24, H + 24];
+      bounds = [-70, -70, W + 70, H + 70];
+      wanted = Math.ceil(((region[2] - region[0]) * (region[3] - region[1])) / (cellSize * cellSize));
     }
 
     // Poisson-disc-ish sampling via rejection on a spatial hash
-    const minD = cellSize * 0.62;
-    const bucket = minD;
+    const minD = cellSize * 0.7;
     const grid = new Map<string, number[]>();
-    const key = (i: number, j: number) => `${i},${j}`;
     const pts: { hx: number; hy: number }[] = [];
-    const maxTries = 40000;
-    const area = (region[2] - region[0]) * (region[3] - region[1]);
-    const wanted = mode === 'hero' ? (narrow ? 520 : 1100) : Math.ceil(area / (cellSize * cellSize));
-    for (let n = 0; n < maxTries && pts.length < wanted; n++) {
+    for (let n = 0; n < 60000 && pts.length < wanted; n++) {
       const x = region[0] + Math.random() * (region[2] - region[0]);
       const y = region[1] + Math.random() * (region[3] - region[1]);
       if (!inside(x, y)) continue;
-      const d = minD / densAt(x, y);
-      const gi = Math.floor(x / bucket), gj = Math.floor(y / bucket);
-      const reach = Math.ceil(d / bucket) + 1;
+      const gi = Math.floor(x / minD), gj = Math.floor(y / minD);
       let ok = true;
-      for (let i = gi - reach; i <= gi + reach && ok; i++)
-        for (let j = gj - reach; j <= gj + reach && ok; j++) {
-          const lst = grid.get(key(i, j));
+      for (let i = gi - 2; i <= gi + 2 && ok; i++)
+        for (let j = gj - 2; j <= gj + 2 && ok; j++) {
+          const lst = grid.get(`${i},${j}`);
           if (!lst) continue;
           for (const idx of lst) {
             const p = pts[idx];
-            if ((p.hx - x) ** 2 + (p.hy - y) ** 2 < d * d) { ok = false; break; }
+            if ((p.hx - x) ** 2 + (p.hy - y) ** 2 < minD * minD) { ok = false; break; }
           }
         }
       if (!ok) continue;
       pts.push({ hx: x, hy: y });
-      const k = key(gi, gj);
+      const k = `${gi},${gj}`;
       (grid.get(k) ?? grid.set(k, []).get(k)!).push(pts.length - 1);
     }
 
-    cells = pts.map((p) => {
-      const st = stateAt(p.hx, p.hy, 0);
-      return { hx: p.hx, hy: p.hy, x: p.hx, y: p.hy, ph: Math.random() * 6.283, sp: 0.15 + Math.random() * 0.25,
-               st, ov: -1, ovT: 0, ring: 0, c: pal.states[st].slice() as RGB };
-    });
+    cells = pts.map((p) => newCell(p.hx, p.hy, 0));
+    // settle the packing so the first frame already looks like tissue: first evenly
+    // (cells feel all their neighbours), then with each cell limited to its own reach -
+    // about the inradius of a packed cell - so the sheet neither spreads nor has holes
+    rmax = cellSize * 3;
+    for (let i = 0; i < 14; i++) relax(1);
+    rmax = cellSize * 0.555;
+    retune(0, 1);
+    for (const p of cells) { p.st = stateAt(p.hx, p.hy, 0); p.c = pal.states[p.st].slice() as RGB; }
+
     immune = mode === 'hero'
-      ? Array.from({ length: narrow ? 6 : 14 }, () => {
+      ? Array.from({ length: narrow ? 5 : 11 }, () => {
           const p = cells[Math.floor(Math.random() * cells.length)];
-          return { x: p.hx, y: p.hy, a: Math.random() * 6.283, v: 6 + Math.random() * 8 };
+          return { x: p.hx, y: p.hy, a: Math.random() * 6.283, v: 7 + Math.random() * 9, ph: Math.random() * 6.283 };
         })
       : [];
+    // out-of-focus cells deeper in the tissue
+    bokeh = mode === 'hero'
+      ? Array.from({ length: narrow ? 7 : 14 }, () => {
+          const a = Math.random() * 6.283, d = R * (0.45 + Math.random() * 0.7);
+          return { x: cx + Math.cos(a) * d, y: cy + Math.sin(a) * d, r: R * (0.1 + Math.random() * 0.16),
+                   st: Math.floor(Math.random() * NSTATES), ph: Math.random() * 6.283, sp: 0.03 + Math.random() * 0.05 };
+        })
+      : [];
+  }
+
+  /** One packing step: every cell eases towards the centre of the room it has,
+   *  where "room" is its Voronoi cell clipped to its own reach. Inside the
+   *  tissue that evens the packing out; at the edge it lets the sheet spread
+   *  only when it is being pushed from within. */
+  function relax(k: number) {
+    if (cells.length < 3) return;
+    const vor = Delaunay.from(cells, (p) => p.hx, (p) => p.hy).voronoi(bounds);
+    for (let i = 0; i < cells.length; i++) {
+      const p = cells[i];
+      const poly = vor.cellPolygon(i);
+      if (!poly) continue;
+      let a = 0, sx = 0, sy = 0, px = 0, py = 0;
+      for (let j = 0; j < poly.length; j++) {
+        let dx = poly[j][0] - p.hx, dy = poly[j][1] - p.hy;
+        const d = Math.hypot(dx, dy);
+        if (d > rmax) { dx *= rmax / d; dy *= rmax / d; }
+        if (j) { const cr = px * dy - dx * py; a += cr; sx += (px + dx) * cr; sy += (py + dy) * cr; }
+        px = dx; py = dy;
+      }
+      if (Math.abs(a) < 1e-6) continue;
+      p.hx += (sx / (3 * a)) * k;
+      p.hy += (sy / (3 * a)) * k;
+    }
   }
 
   function frame(now: number) {
     if (!running) return;
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
-    draw(dt, (now - t0) / 1000);
+    step(dt, (now - t0) / 1000);
+    draw((now - t0) / 1000);
     if (!reduce && onscreen && !document.hidden) raf = requestAnimationFrame(frame);
     else running = false;
   }
 
-  function draw(dt: number, t: number) {
+  function step(dt: number, t: number) {
     if (!cells.length) return;
+
+    // camera: slow drift and zoom about the tissue
+    if (mode === 'hero') {
+      cam.s = 1.025 + 0.025 * Math.sin(t * 0.11);
+      cam.dx = Math.sin(t * 0.07) * R * 0.02;
+      cam.dy = Math.cos(t * 0.05) * R * 0.02;
+    }
+    // cursor in tissue coordinates
+    const mx = (mouse.x - cx - cam.dx) / cam.s + cx, my = (mouse.y - cy - cam.dy) / cam.s + cy;
     const mr = Math.max(90, (mode === 'hero' ? R : H) * 0.28);
 
-    for (const p of cells) {
-      p.x = p.hx + Math.sin(t * p.sp + p.ph) * 2.4;
-      p.y = p.hy + Math.cos(t * p.sp * 0.8 + p.ph) * 2.4;
-      if (mouse.on && p.ovT <= 0 && Math.hypot(p.x - mouse.x, p.y - mouse.y) < mr && Math.random() < dt * 3) {
+    relax(Math.min(1, dt * 1.6));
+    thAge += dt;
+    if (thAge > 0.5) { retune(t, 0.25); thAge = 0; }
+
+    // divisions: a cell is picked, its nucleus condenses for a moment, then it splits
+    if (Math.random() < cells.length * 0.0011 * dt) {
+      const m = cells[Math.floor(Math.random() * cells.length)];
+      if (m.divT <= 0 && m.mit <= 0 && alphaAt(m.hx, m.hy) > 0.15) m.divT = 1.6;
+    }
+
+    const born: Cell[] = [];
+    for (let i = cells.length - 1; i >= 0; i--) {
+      const p = cells[i];
+      if (!alive(p.hx, p.hy)) { cells.splice(i, 1); continue; }
+
+      // the whole sheet sways together, like tissue in medium
+      p.x = p.hx + (vnoise(p.hx * 0.004 + t * 0.05, p.hy * 0.004) - 0.5) * 9;
+      p.y = p.hy + (vnoise(p.hx * 0.004, p.hy * 0.004 + t * 0.05 + 40) - 0.5) * 9;
+
+      if (p.divT > 0) {
+        p.divT -= dt;
+        p.mit = Math.min(1, p.mit + dt * 1.2);
+        if (p.divT <= 0) {
+          const a = Math.random() * Math.PI, ox = Math.cos(a) * 1.5, oy = Math.sin(a) * 1.5;
+          const d = newCell(p.hx + ox, p.hy + oy, p.st);
+          d.ov = p.ov; d.ovT = p.ovT; d.c = p.c.slice() as RGB; d.mit = 1; d.x = p.x + ox; d.y = p.y + oy;
+          p.hx -= ox; p.hy -= oy; p.mit = 1; p.divT = 0;
+          born.push(d);
+        }
+      } else if (p.mit > 0) {
+        p.mit = Math.max(0, p.mit - dt * 0.45);
+      }
+
+      // cursor perturbs cells: they hop to a different state for a while, then relax back
+      if (mouse.on && p.ovT <= 0 && Math.hypot(p.x - mx, p.y - my) < mr && Math.random() < dt * 3) {
         p.ov = (p.st + 1 + Math.floor(Math.random() * (NSTATES - 1))) % NSTATES;
         p.ovT = 4 + Math.random() * 4;
       }
       if (p.ovT > 0) { p.ovT -= dt; if (p.ovT <= 0) p.ov = -1; }
+      // otherwise state follows the slowly drifting spatial field (plasticity over time)
       const next = p.ov >= 0 ? p.ov : stateAt(p.hx, p.hy, t);
       if (next !== p.st) { p.st = next; p.ring = 1; }
-      if (p.ring > 0) p.ring = Math.max(0, p.ring - dt * 0.9);
-      p.c = mix(p.c, pal.states[p.st], Math.min(1, dt * 3));
+      if (p.ring > 0) p.ring = Math.max(0, p.ring - dt * 0.7);
+      p.c = mix(p.c, pal.states[p.st], Math.min(1, dt * 1.8));
     }
+    if (born.length) cells.push(...born);
+
     for (const m of immune) {
       m.a += (Math.random() - 0.5) * dt * 3;
       m.x += Math.cos(m.a) * m.v * dt; m.y += Math.sin(m.a) * m.v * dt;
       const ang = Math.atan2(m.y - cy, m.x - cx);
-      if (Math.hypot(m.x - cx, m.y - cy) > outline(ang) * 0.98) m.a = ang + Math.PI;
+      if (Math.hypot(m.x - cx, m.y - cy) > outline(ang) * 0.8) m.a = ang + Math.PI + (Math.random() - 0.5);
+    }
+  }
+
+  function draw(t: number) {
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+    if (cells.length < 3) return;
+    const light = pal.light;
+
+    // camera
+    g.translate(cx + cam.dx, cy + cam.dy); g.scale(cam.s, cam.s); g.translate(-cx, -cy);
+
+    // --- depth: out-of-focus cells behind the focal plane, drifting with parallax
+    for (const b of bokeh) {
+      const bx = b.x + Math.sin(t * b.sp + b.ph) * R * 0.05 - cam.dx * 1.5;
+      const by = b.y + Math.cos(t * b.sp * 0.8 + b.ph) * R * 0.05 - cam.dy * 1.5;
+      const col = pal.states[b.st];
+      const a = (light ? 0.1 : 0.13) * (0.7 + 0.3 * Math.sin(t * 0.2 + b.ph));
+      const gr = g.createRadialGradient(bx, by, 0, bx, by, b.r);
+      gr.addColorStop(0, rgba(col, a)); gr.addColorStop(0.55, rgba(col, a * 0.6)); gr.addColorStop(1, rgba(col, 0));
+      g.fillStyle = gr;
+      g.beginPath(); g.arc(bx, by, b.r, 0, 6.2832); g.fill();
     }
 
-    g.clearRect(0, 0, W, H);
-    const delaunay = Delaunay.from(cells, (p) => p.x, (p) => p.y);
-    const bounds: [number, number, number, number] = mode === 'hero'
-      ? [cx - R * 1.4, cy - R * 1.4, cx + R * 1.4, cy + R * 1.4]
-      : [0, 0, W, H];
-    const vor = delaunay.voronoi(bounds);
-
-    g.save();
+    // --- the focal plane: the tissue itself
+    const vor = Delaunay.from(cells, (p) => p.x, (p) => p.y).voronoi(bounds);
+    const reach = rmax * 1.7;
     g.lineJoin = 'round';
+    const xs: number[] = [], ys: number[] = [];
     for (let i = 0; i < cells.length; i++) {
       const p = cells[i];
+      const alpha = alphaAt(p.hx, p.hy);
+      if (alpha < 0.02) continue;
       const poly = vor.cellPolygon(i);
       if (!poly) continue;
-      const alpha = alphaAt(p.hx, p.hy) * 0.9;
-      if (alpha < 0.02) continue;
+
+      // membrane outline: the Voronoi cell pulled in a little (intercellular space),
+      // limited to the cell's own reach, with every corner rounded off
+      const n = poly.length - 1;
+      let rsum = 0;
+      for (let k = 0; k < n; k++) {
+        let dx = poly[k][0] - p.x, dy = poly[k][1] - p.y;
+        const d = Math.hypot(dx, dy);
+        if (d > reach) { dx *= reach / d; dy *= reach / d; }
+        xs[k] = p.x + dx * 0.93; ys[k] = p.y + dy * 0.93;
+        rsum += Math.min(d, reach);
+      }
+      const rad = rsum / n;
       g.beginPath();
-      for (let k = 0; k < poly.length; k++) {
-        const x = p.x + (poly[k][0] - p.x) * 0.88, y = p.y + (poly[k][1] - p.y) * 0.88;
-        k ? g.lineTo(x, y) : g.moveTo(x, y);
+      g.moveTo((xs[n - 1] + xs[0]) / 2, (ys[n - 1] + ys[0]) / 2);
+      for (let k = 0; k < n; k++) {
+        const k2 = (k + 1) % n;
+        g.quadraticCurveTo(xs[k], ys[k], (xs[k] + xs[k2]) / 2, (ys[k] + ys[k2]) / 2);
       }
       g.closePath();
-      g.fillStyle = `rgba(${p.c[0] | 0},${p.c[1] | 0},${p.c[2] | 0},${alpha})`;
-      g.fill();
-      if (p.ring > 0) {
-        g.strokeStyle = `rgba(255,240,225,${p.ring * 0.85 * alpha})`;
-        g.lineWidth = 1.5;
-        g.stroke();
-      }
-    }
-    g.restore();
 
-    g.fillStyle = pal.text;
-    g.globalAlpha = 0.85;
-    for (const m of immune) { g.beginPath(); g.arc(m.x, m.y, 2.6, 0, 6.283); g.fill(); }
-    g.globalAlpha = 1;
+      const flash = Math.max(p.ring, p.mit * 0.6);
+      // cytoplasm
+      g.fillStyle = rgba(p.c, (light ? 0.5 : 0.46) * alpha);
+      g.fill();
+      // membrane
+      g.strokeStyle = rgba(mix(p.c, light ? BLACK : WHITE, light ? 0.18 - flash * 0.1 : 0.06 + flash * 0.5),
+                           (light ? 0.75 : 0.7) * alpha);
+      g.lineWidth = 1.1 + flash * 0.9;
+      g.stroke();
+
+      // nucleus: condenses and brightens before a division
+      const nr = rad * 0.36 * p.ns * (1 - p.mit * 0.22);
+      const nxp = p.x + p.nx * rad * 0.35, nyp = p.y + p.ny * rad * 0.35;
+      g.beginPath();
+      g.ellipse(nxp, nyp, nr, nr * (0.78 + p.mit * 0.2), p.na, 0, 6.2832);
+      g.fillStyle = light
+        ? rgba(mix(mix(p.c, BLACK, 0.42), WHITE, p.mit * 0.25), (0.82 + p.mit * 0.15) * alpha)
+        : rgba(mix(p.c, WHITE, 0.22 + p.mit * 0.6), (0.7 + p.mit * 0.3) * alpha);
+      g.fill();
+    }
+
+    // --- immune cells crawling over the section
+    for (const m of immune) {
+      const a = alphaAt(m.x, m.y);
+      if (a < 0.05) continue;
+      const wob = 1 + 0.12 * Math.sin(t * 3 + m.ph);
+      const col = light ? BLACK : WHITE;
+      const gr = g.createRadialGradient(m.x, m.y, 0, m.x, m.y, 9);
+      gr.addColorStop(0, rgba(col, 0.38 * a)); gr.addColorStop(1, rgba(col, 0));
+      g.fillStyle = gr;
+      g.beginPath(); g.arc(m.x, m.y, 9, 0, 6.2832); g.fill();
+      g.fillStyle = rgba(col, 0.9 * a);
+      g.beginPath(); g.ellipse(m.x, m.y, 3.1 * wob, 3.1 / wob, m.a, 0, 6.2832); g.fill();
+    }
+
+    // --- glow: a soft bloom, as light scatters in the sample (dark backgrounds only).
+    // Painted as a tiny light map of the cells and stretched over the frame, which
+    // blurs it for free - far cheaper than blurring the frame itself.
+    if (!light && gg) {
+      const q = glow.width / W;
+      gg.setTransform(1, 0, 0, 1, 0, 0);
+      gg.clearRect(0, 0, glow.width, glow.height);
+      gg.setTransform(q, 0, 0, q, 0, 0);
+      gg.translate(cx + cam.dx, cy + cam.dy); gg.scale(cam.s, cam.s); gg.translate(-cx, -cy);
+      const gr = cellSize * 0.5;
+      for (const p of cells) {
+        const alpha = alphaAt(p.hx, p.hy);
+        if (alpha < 0.05) continue;
+        gg.fillStyle = rgba(mix(p.c, WHITE, p.mit * 0.6), (0.5 + p.mit * 0.5) * alpha);
+        gg.beginPath(); gg.arc(p.x, p.y, gr * (1 + p.mit * 0.5), 0, 6.2832); gg.fill();
+      }
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.globalCompositeOperation = 'lighter';
+      g.globalAlpha = 0.28;
+      g.imageSmoothingEnabled = true;
+      g.drawImage(glow, 0, 0, W, H);
+      g.globalAlpha = 1;
+      g.globalCompositeOperation = 'source-over';
+    }
   }
 
   function start() {
@@ -263,6 +472,7 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
     running = true; last = performance.now();
     raf = requestAnimationFrame(frame);
   }
+  const still = () => { step(0, 0); draw(0); };
 
   // ---- wiring ----
   const onMove = (e: PointerEvent) => {
@@ -270,9 +480,12 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
     mouse.x = e.clientX - r.left; mouse.y = e.clientY - r.top; mouse.on = true;
   };
   const onLeave = () => { mouse.on = false; };
-  const ro = new ResizeObserver(() => { build(); if (reduce) draw(0, 0); });
+  const ro = new ResizeObserver(() => {
+    if (host.clientWidth === W && host.clientHeight === H) return;
+    build(); if (reduce) still();
+  });
   const io = new IntersectionObserver(([e]) => { onscreen = e.isIntersecting; if (onscreen) start(); });
-  const mo = new MutationObserver(() => { pal = readPalette(); if (reduce) draw(0, 0); });
+  const mo = new MutationObserver(() => { pal = readPalette(); if (reduce) still(); });
   const onVis = () => { if (!document.hidden) start(); };
 
   host.addEventListener('pointermove', onMove);
@@ -284,7 +497,7 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
 
   t0 = performance.now();
   build();
-  if (reduce) draw(0, 0); else start();
+  if (reduce) still(); else start();
 
   return () => {
     running = false; cancelAnimationFrame(raf);

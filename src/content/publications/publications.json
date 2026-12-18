@@ -10,7 +10,7 @@
     "doi": "10.1186/s13073-026-01711-0",
     "url": "https://doi.org/10.1186/s13073-026-01711-0",
     "pubmedUrl": null,
-    "preprintUrl": null,
+    "preprintUrl": "https://doi.org/10.1101/2025.01.08.632014",
     "selected": true
   },
   {
@@ -38,7 +38,7 @@
     "doi": "10.7554/eLife.95113",
     "url": "https://doi.org/10.7554/eLife.95113",
     "pubmedUrl": null,
-    "preprintUrl": null,
+    "preprintUrl": "https://doi.org/10.7554/elife.95113.1",
     "selected": true
   },
   {
@@ -123,20 +123,6 @@
     "url": "https://doi.org/10.1101/2025.05.30.656960",
     "pubmedUrl": null,
     "preprintUrl": "https://doi.org/10.1101/2025.05.30.656960",
-    "selected": false
-  },
-  {
-    "id": "withnell2025-biorxiv-gnn",
-    "title": "Integrative spatial modelling of cellular plasticity using graph neural networks and geostatistics",
-    "authors": ["E. Withnell", "C. Celik", "M. Secrier"],
-    "year": 2025,
-    "venue": "bioRxiv",
-    "venueAbbr": "bioRxiv",
-    "type": "preprint",
-    "doi": "10.1101/2025.09.24.678189",
-    "url": "https://doi.org/10.1101/2025.09.24.678189",
-    "pubmedUrl": null,
-    "preprintUrl": "https://doi.org/10.1101/2025.09.24.678189",
     "selected": false
   },
   {
@@ -279,29 +265,55 @@
     "selected": false
   },
   {
-    "id": "celik2024-elife-2",
-    "title": "A single-cell atlas of E. faecalis wound infection reveals novel bacterial-host immunomodulatory mechanisms",
-    "authors": ["C. Celik", "S. Y. T. Lee", "F. R. Tanoto", "M. Veleba", "K. A. Kline", "G. Thibault"],
-    "year": 2024,
-    "venue": "eLife",
+    "id": "shroff2026-biorxiv",
+    "title": "A somatic model of IDH-mutant astrocytoma reveals spatially organized tumor states conserved in human disease",
+    "authors": ["A. Shroff", "Y. Ho", "C. Celik", "A. Bzura", "G. Malagoli Tagliazucchi", "E. Fourli", "et al."],
+    "year": 2026,
+    "venue": "bioRxiv",
     "type": "preprint",
-    "doi": "10.7554/elife.95113.1",
-    "url": "https://doi.org/10.7554/elife.95113.1",
+    "doi": "10.64898/2026.12.02.770562",
+    "url": "https://doi.org/10.64898/2026.12.02.770562",
     "pubmedUrl": null,
-    "preprintUrl": "https://doi.org/10.7554/elife.95113.1",
+    "preprintUrl": "https://doi.org/10.64898/2026.12.02.770562",
     "selected": false
   },
   {
-    "id": "celik2025-biorxiv",
-    "title": "Balancing tumour proliferation and sustained cell cycle arrest through proteostasis remodelling drives immune niche compartmentalisation in breast cancer",
-    "authors": ["C. Celik", "E. Withnell", "S. Pan", "T. Chu", "J. Labbadia", "M. Secrier"],
-    "year": 2025,
-    "venue": "bioRxiv",
-    "type": "preprint",
-    "doi": "10.1101/2025.01.08.632014",
-    "url": "https://doi.org/10.1101/2025.01.08.632014",
+    "id": "dudkevich2022-cell-reports",
+    "title": "Neuronal IRE-1 coordinates an organism-wide cold stress response by regulating fat metabolism",
+    "authors": ["R. Dudkevich", "J. H. Koh", "C. Beaudoin-Chabot", "C. Celik", "I. Lebenthal-Loinger", "S. Karako-Lampert", "S. Ahmad-Albukhari", "G. Thibault", "S. Henis-Korenblit"],
+    "year": 2022,
+    "venue": "Cell Reports",
+    "type": "journal",
+    "doi": "10.1016/j.celrep.2022.111739",
+    "url": "https://doi.org/10.1016/j.celrep.2022.111739",
     "pubmedUrl": null,
-    "preprintUrl": "https://doi.org/10.1101/2025.01.08.632014",
+    "preprintUrl": null,
+    "selected": false
+  },
+  {
+    "id": "duman2014-2014-18th-national-biome",
+    "title": "Investigation of central nervous system neurons under mechanical strain: An in vitro traumatic brain injury model",
+    "authors": ["O. M. Duman", "C. Celik", "M. Sarikanat", "A. S. Urkmez"],
+    "year": 2014,
+    "venue": "2014 18th National Biomedical Engineering Meeting",
+    "type": "abstract",
+    "doi": "10.1109/biyomut.2014.7026384",
+    "url": "https://doi.org/10.1109/biyomut.2014.7026384",
+    "pubmedUrl": null,
+    "preprintUrl": null,
+    "selected": false
+  },
+  {
+    "id": "withnell2026-genome-biology",
+    "title": "SPiCe: integrative spatial modelling of cellular plasticity using graph neural networks and geostatistics",
+    "authors": ["E. Withnell", "C. Celik", "M. Secrier"],
+    "year": 2026,
+    "venue": "Genome Biology",
+    "type": "journal",
+    "doi": "10.1186/s13059-026-04350-1",
+    "url": "https://doi.org/10.1186/s13059-026-04350-1",
+    "pubmedUrl": null,
+    "preprintUrl": "https://doi.org/10.1101/2025.09.24.678189",
     "selected": false
   }
 ]

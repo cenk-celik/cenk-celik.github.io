@@ -1,8 +1,8 @@
 name: Sync publications
 
 # Keeps publications.json's list of publications current - checks
-# Crossref monthly (via ORCID, see scripts/fetch_publications.py) and
-# adds any genuinely new entries automatically. Monthly rather than daily
+# Crossref and OpenAlex weekly (via ORCID, see scripts/fetch_publications.py) and
+# adds any genuinely new entries automatically. Weekly rather than daily
 # because a new publication appearing is a rare event, unlike the daily
 # repos/Bluesky sync in sync-content.yml.
 #
@@ -12,7 +12,7 @@ name: Sync publications
 # history and the script's own module docstring for that whole story).
 on:
   schedule:
-    - cron: "0 6 1 * *" # 06:00 UTC on the 1st of every month
+    - cron: "0 6 * * 1" # 06:00 UTC every Monday
   workflow_dispatch:
 
 permissions:
@@ -38,8 +38,12 @@ jobs:
       - name: Install script dependencies
         run: pip install -r scripts/requirements.txt
 
-      - name: Check Crossref for new publications
+      - name: Check Crossref and OpenAlex for new publications
         run: python scripts/fetch_publications.py
+        env:
+          # Optional contact address for the APIs' "polite pool". Set it as a
+          # repository variable if wanted; the sync works the same without it.
+          PUB_SYNC_MAILTO: ${{ vars.PUB_SYNC_MAILTO }}
 
       - name: Commit changes if any
         env:

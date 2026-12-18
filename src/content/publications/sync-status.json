@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-02T00:55:14+00:00",
+  "timestamp": "2026-12-18T22:44:40+00:00",
   "outcome": "ok",
-  "message": "checked 19 Crossref records for ORCID 0000-0001-8301-0172; nothing new to add; 6 possible existing-entry updates to check by hand: Decoding the complexity of delayed wound healing following Enterococcus faecalis infection; Decoding the complexity of delayed wound healing following Enterococcus faecalis infection; Cell isolation from dorsal mouse skin for single-cell RNA-seq v1; Decoding the complexity of delayed wound healing following Enterococcus faecalis infection; Genetic regulation of injury induced heterotopic ossification in adult zebrafish"
+  "message": "checked 30 records for ORCID 0000-0001-8301-0172 (Crossref, plus 11 found only via OpenAlex); nothing new to add; 2 possible duplicates to check by hand: Cell isolation from dorsal mouse skin for single-cell RNA-seq v1; Self-Assembled Biomimetic Scaffolds for Bone Tissue Engineering"
 }

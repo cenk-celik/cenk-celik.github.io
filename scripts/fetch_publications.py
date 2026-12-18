@@ -73,6 +73,16 @@ does still write sync-status.json (outcome + a plain-English reason) on
 every run, success or failure, so a silent failure is visible straight
 from `git log src/content/publications/sync-status.json`.
 
+Since December 2026 this does two more things. (1) It also asks OpenAlex
+for this ORCID iD's works and loads any DOI Crossref's ORCID search
+missed straight from Crossref - the ORCID filter only finds papers whose
+publisher deposited the iD, which misses real ones. (2) It lists each
+paper once: when a preprint has a published version (eLife's versioned
+DOIs, Crossref's `is-preprint-of`, or bioRxiv's own API), the preprint
+entry is removed and the journal entry - added automatically if it isn't
+there yet - keeps a "Preprint" link to it. Conference papers
+(`proceedings-article`) are filed as `abstract`, which the page hides.
+
 Run manually with: python scripts/fetch_publications.py
 """
 
@@ -80,6 +90,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -89,7 +100,13 @@ CROSSREF_URL = f"https://api.crossref.org/works?filter=orcid:{ORCID_ID}&rows=100
 # A descriptive User-Agent with a contact address, per Crossref's own
 # etiquette (the "polite pool") - not required, but it's free reliability
 # and costs one line. See https://api.crossref.org (their own docs page).
-REQUEST_HEADERS = {"User-Agent": "cenk-celik.github.io publications sync (mailto:cenk.celik@proton.me)"}
+# The contact address is optional and never hardcoded here (this repo is
+# public): set PUB_SYNC_MAILTO in the environment to send one, otherwise
+# the request goes out with a plain client name, which works just as well.
+_MAILTO = os.environ.get("PUB_SYNC_MAILTO", "").strip()
+REQUEST_HEADERS = {
+    "User-Agent": "publications-sync" + (f" (mailto:{_MAILTO})" if _MAILTO else "")
+}
 
 ROOT = Path(__file__).resolve().parent.parent
 PUB_PATH = ROOT / "src" / "content" / "publications" / "publications.json"
@@ -128,7 +145,7 @@ CROSSREF_TYPE_TO_PUB_TYPE = {
     "journal-article": "journal",
     "book-chapter": "book-chapter",
     "posted-content": "preprint",  # overridden for protocols.io - see _classify()
-    "proceedings-article": "journal",
+    "proceedings-article": "abstract",  # conference paper: hidden on the page, like the hand-listed abstracts
     "report": "journal",
     "monograph": "book-chapter",
 }
@@ -140,6 +157,9 @@ CROSSREF_TYPE_TO_PUB_TYPE = {
 # actual preprint server; extend this if another protocol repository
 # ever shows up on this ORCID iD.
 PROTOCOL_DOI_PREFIXES = ("10.17504/",)  # protocols.io
+
+# bioRxiv and medRxiv (10.1101/ historically, 10.64898/ from late 2026).
+BIORXIV_DOI_PREFIXES = ("10.1101/", "10.64898/")
 
 
 def normalise(title: str) -> str:
@@ -273,7 +293,7 @@ def _guess_venue(item: dict, pub_type: str, doi: str) -> str:
         # ORCID iD's record so far - a reasonable default, not a blind
         # guess, but still worth a second glance for anything from a
         # different preprint server.
-        if doi.startswith("10.1101/"):
+        if doi.startswith(BIORXIV_DOI_PREFIXES):
             return "bioRxiv"
         institution = item.get("institution") or []
         if institution and institution[0].get("name"):
@@ -293,6 +313,18 @@ def _make_id(first_author_family: str, year: int, venue: str, existing_ids: set[
     return final
 
 
+def _get_json(url: str):
+    """GET a JSON document, or None on any failure. Never raises."""
+    try:
+        import requests
+
+        resp = requests.get(url, headers=REQUEST_HEADERS, timeout=20)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception:  # noqa: BLE001 - every secondary lookup is best-effort
+        return None
+
+
 def fetch_crossref_works() -> list[dict] | None:
     """Returns the raw list of Crossref work records for ORCID_ID, or
     None if the request failed outright. Never raises."""
@@ -309,6 +341,101 @@ def fetch_crossref_works() -> list[dict] | None:
         return None
 
 
+def fetch_crossref_work(doi: str) -> dict | None:
+    """One Crossref record by DOI, or None (not a Crossref DOI - Zenodo and
+    figshare are DataCite - or the request failed)."""
+    data = _get_json(f"https://api.crossref.org/works/{doi}")
+    return (data or {}).get("message") or None
+
+
+def fetch_openalex_dois() -> list[str]:
+    """DOIs OpenAlex attributes to ORCID_ID. Crossref's ORCID filter only
+    finds works whose publisher deposited the ORCID iD with the metadata,
+    which silently misses real papers (seen on this record: Genome Biology
+    2026, Cell Reports 2022). OpenAlex matches authors itself, so it fills
+    that gap. Best-effort: on failure this returns [] and the run carries
+    on with Crossref alone."""
+    data = _get_json(
+        f"https://api.openalex.org/works?filter=author.orcid:{ORCID_ID}&per-page=200&select=doi"
+    )
+    dois = []
+    for work in (data or {}).get("results", []):
+        if work.get("doi"):
+            dois.append(normalise_doi(work["doi"]))
+    return dois
+
+
+def canonical_doi(doi: str) -> str:
+    """eLife gives every version of a paper its own DOI (10.7554/elife.N.1,
+    .2, .3) on top of the umbrella DOI (10.7554/elife.N). They are one
+    paper, so compare them as one."""
+    return re.sub(r"^(10\.7554/elife\.\d+)\.\d+$", r"\1", normalise_doi(doi))
+
+
+_PUBLISHED_CACHE: dict[str, str | None] = {}
+
+
+def published_doi_for(preprint_doi: str, crossref_item: dict | None) -> str | None:
+    """The DOI of the published version of a preprint, or None if there
+    isn't one (yet). Three signals, in order: eLife's versioned DOIs,
+    Crossref's own `is-preprint-of` relation, and bioRxiv/medRxiv's API,
+    which records the journal DOI once a preprint is published - and is the
+    only one of the three that knows about most of them."""
+    doi = normalise_doi(preprint_doi)
+    if doi in _PUBLISHED_CACHE:
+        return _PUBLISHED_CACHE[doi]
+
+    result: str | None = None
+    if canonical_doi(doi) != doi:
+        result = canonical_doi(doi)
+
+    if result is None:
+        item = crossref_item or fetch_crossref_work(doi) or {}
+        for rel in (item.get("relation") or {}).get("is-preprint-of", []):
+            if rel.get("id"):
+                result = normalise_doi(rel["id"])
+                break
+
+    if result is None and doi.startswith(BIORXIV_DOI_PREFIXES):
+        for server in ("biorxiv", "medrxiv"):
+            data = _get_json(f"https://api.biorxiv.org/details/{server}/{doi}")
+            versions = (data or {}).get("collection") or []
+            if versions:
+                published = (versions[-1].get("published") or "").strip()
+                if published and published.upper() != "NA":
+                    result = normalise_doi(published)
+                break
+
+    _PUBLISHED_CACHE[doi] = result
+    return result
+
+
+def _clean_title(item: dict) -> str:
+    # Crossref titles can carry JATS markup (<i>...</i>) and stray newlines
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", (item.get("title") or [""])[0] or "")).strip()
+
+
+def _build_entry(item: dict, doi: str, pub_type: str, venue: str, existing_ids: set[str]) -> dict:
+    year = _extract_year(item) or datetime.date.today().year
+    authors = _format_authors(item.get("author", []))
+    first_family = (item.get("author", [{}])[0].get("family") or "pub") if item.get("author") else "pub"
+    entry_id = _make_id(first_family, year, venue, existing_ids)
+    existing_ids.add(entry_id)
+    return {
+        "id": entry_id,
+        "title": _clean_title(item),
+        "authors": authors or ["Cenk Celik"],
+        "year": year,
+        "venue": venue,
+        "type": pub_type,
+        "doi": doi,
+        "url": f"https://doi.org/{doi}",
+        "pubmedUrl": None,
+        "preprintUrl": f"https://doi.org/{doi}" if pub_type == "preprint" else None,
+        "selected": False,
+    }
+
+
 def main() -> int:
     if not PUB_PATH.exists():
         write_status("failed", "publications.json not found in this checkout")
@@ -319,67 +446,104 @@ def main() -> int:
     if items is None:
         return 0
 
+    # Every candidate record, keyed by DOI: Crossref's ORCID search first,
+    # then anything OpenAlex knows about that Crossref's search missed.
+    records: dict[str, dict] = {}
+    for item in items:
+        doi = normalise_doi(item.get("DOI", ""))
+        if doi:
+            records[doi] = item
+    known = {canonical_doi(d) for d in records}
+    from_openalex = 0
+    for doi in fetch_openalex_dois():
+        if canonical_doi(doi) in known:
+            continue
+        item = fetch_crossref_work(doi)
+        if item:
+            records[doi] = item
+            known.add(canonical_doi(doi))
+            from_openalex += 1
+
     publications = json.loads(PUB_PATH.read_text(encoding="utf-8"))
-    existing_dois = {normalise_doi(p["doi"]) for p in publications if p.get("doi")}
+    before = format_publications(publications)
+    existing_dois = {canonical_doi(p["doi"]) for p in publications if p.get("doi")}
     existing_titles = {normalise(p["title"]) for p in publications if p.get("title")}
     existing_ids = {p["id"] for p in publications if p.get("id")}
 
-    new_entries: list[dict] = []
+    added: list[str] = []
     possible_updates: list[str] = []  # human-readable titles, for the status message
     checked = 0
 
-    for item in items:
-        doi = normalise_doi(item.get("DOI", ""))
-        # Crossref titles can carry JATS markup (<i>...</i>) and stray newlines
-        title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", (item.get("title") or [""])[0] or "")).strip()
-        if not doi or not title:
-            continue
+    def add_record(item: dict, doi: str) -> dict | None:
+        classified = _classify(item, doi)
+        if classified is None or not _clean_title(item):
+            return None
+        entry = _build_entry(item, doi, classified[0], classified[1], existing_ids)
+        publications.append(entry)
+        existing_dois.add(canonical_doi(doi))
+        existing_titles.add(normalise(entry["title"]))
+        added.append(entry["title"])
+        return entry
 
+    # --- 1. New works ---------------------------------------------------
+    for doi, item in records.items():
+        title = _clean_title(item)
+        if not title:
+            continue
         classified = _classify(item, doi)
         if classified is None:
             continue
-        pub_type, venue = classified
         checked += 1
-
-        if doi in existing_dois:
+        if canonical_doi(doi) in existing_dois:
             continue
-
-        title_key = normalise(title)
-        if title_key in existing_titles:
+        if classified[0] == "preprint":
+            published = published_doi_for(doi, item)
+            if published and canonical_doi(published) in existing_dois:
+                continue  # its published version is already listed
+        if normalise(title) in existing_titles:
             possible_updates.append(title)
             continue
+        add_record(item, doi)
 
-        year = _extract_year(item) or datetime.date.today().year
-        authors = _format_authors(item.get("author", []))
-        first_family = (item.get("author", [{}])[0].get("family") or "pub") if item.get("author") else "pub"
-        entry_id = _make_id(first_family, year, venue, existing_ids)
-        existing_ids.add(entry_id)
+    # --- 2. Preprints that have since been published ---------------------
+    # A paper is listed once: when a journal version exists, the preprint
+    # entry goes and the journal entry keeps a "Preprint" link to it.
+    superseded: list[str] = []
+    for pub in list(publications):
+        if pub.get("type") != "preprint" or not pub.get("doi"):
+            continue
+        doi = normalise_doi(pub["doi"])
+        published = published_doi_for(doi, records.get(doi))
+        if not published:
+            continue
+        target = next(
+            (p for p in publications
+             if p is not pub and p.get("doi") and canonical_doi(p["doi"]) == canonical_doi(published)),
+            None,
+        )
+        if target is None:
+            item = records.get(published) or fetch_crossref_work(published)
+            target = add_record(item, published) if item else None
+        if target is None:
+            continue  # couldn't load the journal record: keep the preprint for now
+        if not target.get("preprintUrl"):
+            target["preprintUrl"] = pub.get("url") or f"https://doi.org/{doi}"
+        if pub.get("selected"):
+            target["selected"] = True
+        publications.remove(pub)
+        superseded.append(pub["title"])
 
-        new_entries.append({
-            "id": entry_id,
-            "title": title,
-            "authors": authors or ["Cenk Celik"],
-            "year": year,
-            "venue": venue,
-            "type": pub_type,
-            "doi": doi,
-            "url": f"https://doi.org/{doi}",
-            "pubmedUrl": None,
-            "preprintUrl": f"https://doi.org/{doi}" if pub_type == "preprint" else None,
-            "selected": False,
-        })
-        existing_dois.add(doi)
-        existing_titles.add(title_key)
+    after = format_publications(publications)
+    if after != before:
+        PUB_PATH.write_text(after, encoding="utf-8")
 
-    if new_entries:
-        publications.extend(new_entries)
-        PUB_PATH.write_text(format_publications(publications), encoding="utf-8")
-
-    parts = [f"checked {checked} Crossref record{'s' if checked != 1 else ''} for ORCID {ORCID_ID}"]
-    parts.append(f"added {len(new_entries)} new" if new_entries else "nothing new to add")
+    parts = [f"checked {checked} record{'s' if checked != 1 else ''} for ORCID {ORCID_ID} (Crossref, plus {from_openalex} found only via OpenAlex)"]
+    parts.append(f"added {len(added)} new: " + "; ".join(added[:5]) if added else "nothing new to add")
+    if superseded:
+        parts.append(f"removed {len(superseded)} preprint{'s' if len(superseded) != 1 else ''} now published: " + "; ".join(superseded[:5]))
     if possible_updates:
-        joined = "; ".join(possible_updates[:5])
-        parts.append(f"{len(possible_updates)} possible existing-entry update{'s' if len(possible_updates) != 1 else ''} to check by hand: {joined}")
+        uniq = sorted(set(possible_updates))
+        parts.append(f"{len(uniq)} possible duplicate{'s' if len(uniq) != 1 else ''} to check by hand: " + "; ".join(uniq[:5]))
     write_status("ok", "; ".join(parts))
     print("; ".join(parts))
     return 0

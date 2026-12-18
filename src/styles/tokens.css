@@ -69,11 +69,13 @@
   --color-accent-text: #1a1310;
   --color-tag-bg: #201b17;
   --color-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
-  /* Generic tumour cell states (hero + page banners). Categorical; yellow / red / purple / cyan, sampled from the Cancer Grand Challenges gradient (muted; purple deepened for contrast) and checked to stay distinguishable under deuteranopia, protanopia and tritanopia. */
-  --state-1: #dfbf54;
-  --state-2: #d85364;
-  --state-3: #694d97;
-  --state-4: #77bddb;
+  /* Generic tumour cell states (hero + page banners): sand / rose / purple / cyan.
+     One mid-tone set for both themes, chosen to hold contrast against the light and the
+     dark background and to stay distinguishable under deuteranopia, protanopia and tritanopia. */
+  --state-1: #c3a071;
+  --state-2: #985558;
+  --state-3: #685eaa;
+  --state-4: #4fb3c9;
   color-scheme: dark;
 }
 
@@ -92,10 +94,10 @@
   --color-accent-text: #fff9f6;
   --color-tag-bg: #f3ece4;
   --color-shadow: 0 8px 30px rgba(30, 20, 10, 0.08);
-  --state-1: #cca42b;
-  --state-2: #ca4b5b;
-  --state-3: #58467d;
-  --state-4: #5aaaca;
+  --state-1: #c3a071;
+  --state-2: #985558;
+  --state-3: #685eaa;
+  --state-4: #4fb3c9;
   color-scheme: light;
 }
 
