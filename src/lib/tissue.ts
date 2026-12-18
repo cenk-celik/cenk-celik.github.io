@@ -1,548 +1,480 @@
 /**
- * Tissue animation: a living tissue section seen down a microscope.
+ * Tissue animation: living tissue filmed through a microscope.
  *
- * Cells are a Voronoi tessellation, but drawn and simulated as cells rather
- * than polygons:
- *   - each has a soft rounded membrane, a cytoplasm and a nucleus;
- *   - the sheet behaves as packed tissue: every cell eases towards the centre
- *     of the space its neighbours leave it, so the whole sheet rearranges
- *     when something changes;
- *   - cells divide (the nucleus condenses and brightens, then the cell splits
- *     in two and the neighbours make room), which slowly pushes the tissue
- *     outwards; cells that drift past the faded edge are dropped unseen;
- *   - each cell occupies one of four generic tumour cell states and switches
- *     between them over time (plasticity); the cursor perturbs nearby cells.
+ * Rendered per pixel on the GPU (WebGL2) rather than drawn as shapes, so cells
+ * are lit bodies instead of outlined polygons:
+ *   - every cell is a soft dome with a nucleus, lit by a key light, with a wet
+ *     highlight, light bleeding through its thin edge and shadow pooling in
+ *     the gaps between cells (there are no drawn outlines);
+ *   - a shallow depth of field: the middle of the sample is sharp and the rest
+ *     melts into colour;
+ *   - a slow camera move, a light sweep, soft discs passing the lens and film grain.
  *
- * Around that sits the "camera": a slow drift and zoom, out-of-focus cells
- * deeper in the tissue, a soft glow on dark backgrounds, and immune cells
- * crawling across the section.
+ * Each cell occupies one of four generic tumour cell states and drifts between
+ * them over time (plasticity); the cursor perturbs nearby cells. The shares of
+ * the four states are held steady by re-deriving the cut points on the state
+ * field as it drifts.
  *
- *  - hero   : a tissue blob on the right of the viewport
+ *  - hero   : a tissue blob on the right of the viewport, with immune cells
  *  - banner : a wide strip of tissue fading in from the right, behind page titles
  *
- * State colours come from the --state-1..4 CSS tokens, so light/dark just works.
+ * State colours come from the --state-1..4 CSS tokens. Without WebGL2 the
+ * Canvas 2D renderer in tissue2d.ts is used instead.
  */
-import { Delaunay } from 'd3-delaunay';
-
 export type TissueMode = 'hero' | 'banner';
 type RGB = [number, number, number];
 
-interface Cell {
-  hx: number; hy: number;        // home position (simulated)
-  x: number; y: number;          // drawn position (home + tissue sway)
-  st: number;                    // current state 0..3
-  ov: number; ovT: number;       // state forced by the cursor, and time left on it
-  ring: number;                  // membrane flash after a state switch
-  c: RGB;                        // displayed colour, eases towards the state colour
-  nx: number; ny: number;        // nucleus offset within the cell (-1..1)
-  na: number; ns: number;        // nucleus angle and size factor
-  mit: number;                   // mitotic glow 0..1
-  divT: number;                  // countdown to division (0 = not dividing)
-}
-interface Immune { x: number; y: number; a: number; v: number; ph: number }
-interface Bokeh { x: number; y: number; r: number; st: number; ph: number; sp: number }
+const NOISE_N = 64;
+const N_IMMUNE = 10;
+// Share of the visible tissue in each state: mostly purple, then cyan, red and
+// least yellow. Field order is yellow < red < purple < cyan.
+const STATE_SHARES = [0.1, 0.16, 0.43];
 
-const NSTATES = 4;
-
-// ---- smooth value noise -------------------------------------------------
-const PERM = new Uint8Array(512);
+// ---- the state field: a tiling lattice of random values, shared with the shader
+const LATTICE = new Float32Array(NOISE_N * NOISE_N);
 {
-  const a = [...Array(256).keys()];
   let s = 7;
   const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
-  for (let i = 255; i > 0; i--) {
-    const j = Math.floor(rnd() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  for (let i = 0; i < 512; i++) PERM[i] = a[i & 255];
+  for (let i = 0; i < LATTICE.length; i++) LATTICE[i] = Math.round(rnd() * 255) / 255;
 }
-const fade = (t: number) => t * t * (3 - 2 * t);
-function vnoise(x: number, y: number) {
-  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
-  const h = (i: number, j: number) => PERM[(PERM[i & 255] + j) & 255] / 255;
-  const u = fade(xf), v = fade(yf);
-  return (h(xi, yi) * (1 - u) + h(xi + 1, yi) * u) * (1 - v) +
-         (h(xi, yi + 1) * (1 - u) + h(xi + 1, yi + 1) * u) * v;
+/** Bilinear lookup with wrap, matching a LINEAR/REPEAT texture read at lattice coords. */
+function lattice(x: number, y: number) {
+  x -= 0.5; y -= 0.5;
+  const xi = Math.floor(x), yi = Math.floor(y), u = x - xi, v = y - yi;
+  const at = (i: number, j: number) => LATTICE[((j % NOISE_N + NOISE_N) % NOISE_N) * NOISE_N + ((i % NOISE_N + NOISE_N) % NOISE_N)];
+  return (at(xi, yi) * (1 - u) + at(xi + 1, yi) * u) * (1 - v) + (at(xi, yi + 1) * (1 - u) + at(xi + 1, yi + 1) * u) * v;
 }
-function stateField(x: number, y: number, t: number) {
-  const f = vnoise(x * 0.006 + 10 + t * 0.014, y * 0.006 + 10 - t * 0.011) * 0.7 + vnoise(x * 0.02, y * 0.02) * 0.3;
-  return f;
-}
-// Share of the visible tissue in each state: mostly purple, then cyan, red and
-// least yellow. Field order is yellow < red < purple < cyan, so neighbouring
-// territories follow that gradient. The cut points on the field are re-derived
-// from the cells on screen as the field drifts, so these shares hold over time.
-const STATE_SHARES = [0.1, 0.16, 0.43, 0.31];
-const stateFor = (f: number, th: number[]) => {
-  let st = 0;
-  while (st < th.length && f >= th[st]) st++;
-  return st;
-};
+const field = (x: number, y: number, t: number) =>
+  lattice(x * 0.006 + 10 + t * 0.014, y * 0.006 + 10 - t * 0.011) * 0.7 + lattice(x * 0.02, y * 0.02) * 0.3;
 
-// ---- colour -------------------------------------------------------------
 function parseColour(v: string, fallback: RGB): RGB {
   const m = v.trim().match(/^#([0-9a-f]{6})$/i);
   if (!m) return fallback;
   const n = parseInt(m[1], 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
-const mix = (a: RGB, b: RGB, t: number): RGB => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
-const rgba = (c: RGB, a: number) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
-const WHITE: RGB = [255, 250, 244];
-const BLACK: RGB = [18, 14, 12];
-
 function readPalette() {
   const cs = getComputedStyle(document.documentElement);
   const fallback: RGB[] = [[195, 160, 113], [152, 85, 88], [104, 94, 170], [79, 179, 201]];
   return {
     states: fallback.map((f, i) => parseColour(cs.getPropertyValue(`--state-${i + 1}`), f)),
-    text: parseColour(cs.getPropertyValue('--color-text'), [236, 231, 226]),
     light: document.documentElement.getAttribute('data-theme') === 'light',
   };
 }
 
-const sstep = (v: number) => { const t = Math.min(1, Math.max(0, v)); return t * t * (3 - 2 * t); };
+const VERT = `#version 300 es
+in vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }`;
 
-// ---- main ---------------------------------------------------------------
-export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'): () => void {
-  const host = canvas.parentElement as HTMLElement;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return () => {};
-  const g = ctx; // non-null alias for closures
+const FRAG = `#version 300 es
+precision highp float;
+uniform vec2 uRes;        // canvas size, css px
+uniform float uDpr, uTime, uCell, uR, uLight, uHero, uNarrow;
+uniform vec2 uCentre;     // tissue centre, css px
+uniform vec4 uCam;        // scale, roll, dx, dy
+uniform vec3 uTh;         // cut points on the state field
+uniform vec3 uCol[4];     // state colours, 0..1
+uniform vec3 uMouse;      // x, y in tissue px, strength 0..1
+uniform vec3 uImm[${N_IMMUNE}];    // immune cells: x, y in tissue px, phase
+uniform sampler2D uNoise;
+out vec4 o;
 
-  // small offscreen buffer for the glow pass
-  const glow = document.createElement('canvas');
-  const gg = glow.getContext('2d');
+float h1(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+vec2 h2(vec2 p) {
+  return fract(sin(vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)))) * 43758.5453);
+}
+float nz(vec2 p) { return texture(uNoise, p / ${NOISE_N}.0).r; }
+// the same lattice read with smooth interpolation, for shapes that must not crease
+float nzs(vec2 p) {
+  vec2 q = p - 0.5, i = floor(q), f = q - i;
+  return nz(i + 0.5 + f * f * (3.0 - 2.0 * f));
+}
+// stroma runs through the tumour in thin winding bands
+float stromaAt(vec2 px) { return nzs(px * 0.0042 + 30.0); }
+float fieldAt(vec2 px) {
+  return nz(px * 0.006 + vec2(10.0 + uTime * 0.014, 10.0 - uTime * 0.011)) * 0.7 + nz(px * 0.02) * 0.3;
+}
+// where a cell sits inside its lattice square: it jostles slowly, like packed tissue
+vec2 siteOf(vec2 g) {
+  vec2 h = h2(g);
+  return 0.5 + 0.27 * sin(uTime * (0.1 + 0.16 * h.yx) + 6.2832 * h);
+}
+// colour of the cell living in lattice square g
+// cells sit on a sheared (hexagonal) lattice, as packed epithelium does
+vec2 toWorld(vec2 l) { return vec2(l.x + 0.5 * l.y, 0.866 * l.y); }
+// what lives in lattice square g: 0 a tumour cell, 1 a stromal cell, 2 an immune cell
+float cellType(vec2 g) {
+  if (abs(stromaAt(toWorld(g + 0.5) * uCell) - 0.5) < 0.04) return h1(g + 21.4) < 0.22 ? 2.0 : 1.0;
+  return h1(g + 13.7) < 0.035 ? 2.0 : 0.0;
+}
+vec3 cellColour(vec2 g, vec2 site) {
+  float typ = cellType(g);
+  if (typ > 1.5) return mix(vec3(0.6, 0.6, 0.62), vec3(0.74, 0.74, 0.78), uLight) * (0.9 + 0.2 * h1(g + 1.7));
+  if (typ > 0.5) return mix(vec3(0.42, 0.36, 0.36), vec3(0.72, 0.64, 0.63), uLight) * (0.85 + 0.3 * h1(g + 1.7));
+  vec2 px = toWorld(g + site) * uCell;
+  float f = fieldAt(px);
+  // the cursor pushes nearby cells into other states
+  float mr = max(90.0, uR * 0.3);
+  f += uMouse.z * smoothstep(mr, mr * 0.25, length(px - uMouse.xy)) * (h1(g + 7.3) - 0.5) * 0.7;
+  float w = 0.012;
+  vec3 c = uCol[0];
+  c = mix(c, uCol[1], smoothstep(uTh.x - w, uTh.x + w, f));
+  c = mix(c, uCol[2], smoothstep(uTh.y - w, uTh.y + w, f));
+  c = mix(c, uCol[3], smoothstep(uTh.z - w, uTh.z + w, f));
+  c = mix(vec3(dot(c, vec3(0.3, 0.55, 0.15))), c, mix(0.9, 0.8, uLight));
+  return c * (0.9 + 0.2 * h1(g + 1.7));
+}
 
-  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  let pal = readPalette();
+void main() {
+  vec2 frag = vec2(gl_FragCoord.x, uRes.y * uDpr - gl_FragCoord.y) / uDpr;
+  // camera
+  vec2 q = frag - uCentre - uCam.zw;
+  float cr = cos(uCam.y), sr = sin(uCam.y);
+  vec2 p = vec2(q.x * cr + q.y * sr, -q.x * sr + q.y * cr) / uCam.x;   // tissue px, centre at 0
+  vec2 uv = p / uCell;
+  // bend space a little so cell borders curve instead of running straight
+  uv += 0.34 * (vec2(nzs(uv * 0.55 + 3.0), nzs(uv * 0.55 + 17.0)) - 0.5)
+      + 0.26 * (vec2(nzs(uv * 1.35 + 41.0), nzs(uv * 1.35 + 59.0)) - 0.5);
 
-  let W = 0, H = 0, dpr = 1, cx = 0, cy = 0, R = 0, cellSize = 24, rmax = 14;
-  let cells: Cell[] = [];
-  let immune: Immune[] = [];
-  let bokeh: Bokeh[] = [];
-  let outline: (a: number) => number = () => 1;
-  let alphaAt: (x: number, y: number) => number = () => 1;
-  let alive: (x: number, y: number) => boolean = () => true;
-  let bounds: [number, number, number, number] = [0, 0, 1, 1];
-  const mouse = { x: -1e4, y: -1e4, on: false };
-  const cam = { s: 1, dx: 0, dy: 0, r: 0 };
-  const applyCam = (c: CanvasRenderingContext2D) => {
-    c.translate(cx + cam.dx, cy + cam.dy); c.rotate(cam.r); c.scale(cam.s, cam.s); c.translate(-cx, -cy);
-  };
+  vec3 L = normalize(vec3(-0.55, -0.68, 0.62));
+  float amb = mix(0.24, 0.44, uLight), key = mix(0.8, 0.64, uLight);
+  // ---- where the tissue is, and how sharply it is in focus
+  float rim, alpha, blur;
+  vec2 pn = p / uR;
+  if (uHero > 0.5) {
+    float ang = atan(p.y, p.x);
+    rim = length(p) / (uR * (0.86 + 0.28 * nz(vec2(cos(ang), sin(ang)) * 1.3 + 5.0)));
+    alpha = smoothstep(1.04, 0.7, rim);
+    // the focal plane is tilted: the upper left stays sharp, the lower right falls away
+    blur = smoothstep(0.42, 1.0, rim * 0.82 + 0.3 * dot(pn, vec2(0.6, 0.8)));
+  } else {
+    float fx = smoothstep(0.0, 1.0, (frag.x / uRes.x - mix(0.38, 0.05, uNarrow)) * mix(2.0, 1.6, uNarrow));
+    float fy = smoothstep(0.0, 1.0, min(frag.y, uRes.y - frag.y) / (uRes.y * 0.35));
+    float fr = smoothstep(0.0, 1.0, (uRes.x - frag.x) / (uRes.x * 0.1));
+    alpha = fx * fy * fr;
+    rim = 1.0 - alpha;
+    blur = smoothstep(0.75, 0.15, alpha);
+    pn = (frag - uRes * vec2(0.7, 0.5)) / uRes.y * 0.3;   // gentler light falloff along the strip
+  }
+  // everything below is the costly part, so it runs only where there is tissue to see
+  vec3 sharp = vec3(0.0), soft = vec3(0.0);
+  if (alpha > 0.002) {
+    // ---- which cell is this pixel in, and how far from its edge
+    vec2 lat = vec2(uv.x - uv.y * 0.57735, uv.y * 1.1547);
+    vec2 gi = floor(lat), gf = lat - gi;
+    vec2 mg = vec2(0.0), mr = vec2(0.0);
+    float md = 8.0;
+    float softW = 0.0;
+    for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {
+      vec2 g = vec2(float(i), float(j));
+      vec2 s = siteOf(gi + g);
+      vec2 r = toWorld(g + s - gf);
+      float d = dot(r, r);
+      if (abs(i) <= 1 && abs(j) <= 1) { float w = exp(-d * 2.6); soft += w * cellColour(gi + g, s); softW += w; }
+      if (d < md) { md = d; mr = r; mg = g; }
+    }
+    float edge = 8.0, typ = 0.0;
+    vec2 sdir = vec2(1.0, 0.0);
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+      vec2 g = mg + vec2(float(i), float(j));
+      vec2 r = toWorld(g + siteOf(gi + g) - gf);
+      if (dot(mr - r, mr - r) > 0.00001) edge = min(edge, dot(0.5 * (mr + r), normalize(r - mr)));
+    }
+    // round the corners off: a cell is also limited by its own reach from its centre
+    {
+      vec2 id0 = gi + mg;
+      typ = cellType(id0);
+      float reach, k = 0.34;
+      if (typ > 1.5) {
+        reach = 0.36 - length(mr);                               // immune: small and round
+      } else if (typ > 0.5) {
+        // stromal: a spindle lying along its band
+        vec2 c0 = toWorld(id0 + 0.5) * uCell;
+        vec2 gr = vec2(stromaAt(c0 + vec2(6.0, 0.0)) - stromaAt(c0 - vec2(6.0, 0.0)),
+                       stromaAt(c0 + vec2(0.0, 6.0)) - stromaAt(c0 - vec2(0.0, 6.0)));
+        sdir = normalize(vec2(-gr.y, gr.x) + 1e-5);
+        reach = 0.6 - length(vec2(dot(mr, sdir) * 0.6, dot(mr, vec2(-sdir.y, sdir.x)) * 2.0));
+      } else {
+        // tumour: each cell its own size, with an uneven outline
+        float an = atan(mr.y, mr.x);
+        reach = 0.5 + 0.15 * h1(id0 + 2.2) + 0.05 * sin(an * 3.0 + 6.28 * h1(id0 + 4.4)) + 0.03 * sin(an * 5.0 + 6.28 * h1(id0 + 6.6))
+              - length(mr);
+      }
+      float hh = clamp(0.5 + 0.5 * (reach - edge) / k, 0.0, 1.0);
+      edge = mix(reach, edge, hh) - k * hh * (1.0 - hh);
+    }
+    vec2 id = gi + mg;
+    vec3 base = cellColour(id, siteOf(id));
+    soft /= softW;
 
-  let raf = 0, last = 0, t0 = 0, running = false, onscreen = true;
-  let th = [0.35, 0.42, 0.56], thAge = 1e9;
+    // ---- shape: a dome for the cell body, a second bump for the nucleus
+    float body = smoothstep(0.0, 0.05, edge);
+    float dome = 1.0 - pow(1.0 - clamp(edge / 0.36, 0.0, 1.0), 2.0);
+    dome = dome * dome * (3.0 - 2.0 * dome);
+    vec2 hn = h2(id + 3.1);
+    // occasionally a cell is in mitosis: its nucleus condenses, brightens and stretches
+    float mph = fract(uTime * 0.035 + h1(id + 9.2) * 6.0);
+    float mit = (typ < 0.5 && h1(id + 5.5) > 0.82) ? smoothstep(0.0, 0.03, mph) * smoothstep(0.1, 0.06, mph) : 0.0;
+    float na = hn.x * 6.2832;
+    vec2 nv = -mr - (hn - 0.5) * 0.16;                       // from the nucleus centre to this pixel
+    nv = vec2(nv.x * cos(na) + nv.y * sin(na), -nv.x * sin(na) + nv.y * cos(na));
+    nv.y *= 1.25 + mit * 0.9;
+    float nd = length(nv) / (0.23 + 0.05 * hn.y);
+    if (typ > 1.5) nd = length(mr) / 0.27;                                    // immune: mostly nucleus
+    else if (typ > 0.5) nd = length(vec2(dot(mr, sdir) * 0.75, dot(mr, vec2(-sdir.y, sdir.x)) * 2.6)) / 0.2;
+    float nuc = smoothstep(1.0, 0.15, nd);
+    float grainy = nz(uv * 9.0 + id * 3.7) - 0.5;             // texture inside the cell
+    float H = (dome * 0.42 + nuc * 0.16) * (typ > 0.5 && typ < 1.5 ? 0.6 : 1.0) + grainy * 0.03 * body;
 
-  /** Re-derive the state cut points so the visible cells split by STATE_SHARES. */
-  function retune(t: number, blend: number) {
-    const f: number[] = [];
-    for (const p of cells) if (alphaAt(p.hx, p.hy) > 0.2) f.push(stateField(p.hx, p.hy, t));
-    if (f.length < 8) return;
-    f.sort((a, b) => a - b);
-    let cum = 0;
-    for (let i = 0; i < th.length; i++) {
-      cum += STATE_SHARES[i];
-      const target = f[Math.min(f.length - 1, Math.floor(cum * f.length))];
-      th[i] += (target - th[i]) * blend;
+    // ---- lighting
+    vec2 gs = vec2(dFdx(H), -dFdy(H)) * uCell * uDpr * uCam.x;
+    vec3 n = normalize(vec3(-gs * mix(1.15, 0.8, uLight), 1.0));
+    float diff = max(dot(n, L), 0.0);
+    float spec = pow(max(dot(n, normalize(L + vec3(0.0, 0.0, 1.0))), 0.0), 26.0);
+
+    vec3 alb = base * (1.0 + grainy * 0.22);
+    alb = mix(alb, alb * (typ > 1.5 ? 0.42 : mix(0.5, 0.52, uLight)) * (typ > 1.5 ? vec3(0.8, 0.82, 1.0) : vec3(1.0)), nuc);          // nucleus: denser, darker
+    alb = mix(alb, mix(base, vec3(1.0), 0.55), nuc * mit * 0.85);      // ...and bright in mitosis
+    float ao = mix(0.5, 1.0, smoothstep(0.0, 0.2, edge));
+    vec3 lit = alb * (amb + key * (0.25 + 0.75 * diff)) * ao;
+    lit += base * 0.22 * pow(1.0 - dome, 2.0) * body;                    // light through the thin rim
+    lit += spec * mix(0.1, 0.05, uLight) * body;
+    vec3 gap = soft * mix(0.24, 0.4, uLight);                          // shadowed space between cells
+    sharp = mix(gap, lit, body);
+  }
+  vec3 col = mix(sharp, soft * (amb + key * 0.62), blur);
+
+  // ---- immune cells: small pale bodies crawling over the section
+  for (int k = 0; k < ${N_IMMUNE}; k++) {
+    vec3 im = uImm[k];
+    if (im.z < -50.0) continue;
+    float rr = uCell * (0.17 + 0.025 * sin(uTime * 2.2 + im.z));
+    vec2 dv = (p - im.xy) / rr;
+    float dd = length(dv);
+    col *= 1.0 - 0.45 * smoothstep(1.7, 0.5, length(dv - vec2(0.35, 0.45))) * (1.0 - blur);
+    if (dd < 1.0) {
+      vec3 sn = vec3(dv, sqrt(1.0 - dd * dd));
+      vec3 sc = mix(vec3(0.66, 0.64, 0.6), vec3(0.2, 0.19, 0.2), uLight)
+              * (amb + key * (0.3 + 0.7 * max(dot(sn, L), 0.0)))
+              + pow(max(dot(sn, normalize(L + vec3(0.0, 0.0, 1.0))), 0.0), 30.0) * 0.4;
+      col = mix(col, sc, smoothstep(1.0, 0.8, dd) * (1.0 - blur * 0.8));
     }
   }
-  const stateAt = (x: number, y: number, t: number) => stateFor(stateField(x, y, t), th);
 
-  const newCell = (hx: number, hy: number, st: number): Cell => ({
-    hx, hy, x: hx, y: hy, st, ov: -1, ovT: 0, ring: 0, c: pal.states[st].slice() as RGB,
-    nx: (Math.random() - 0.5) * 0.5, ny: (Math.random() - 0.5) * 0.5,
-    na: Math.random() * Math.PI, ns: 0.85 + Math.random() * 0.3, mit: 0, divT: 0,
-  });
+  // ---- the shot: key light falling off across the sample, and a slow sweep of light
+  float fall = dot(pn, vec2(0.6, 0.78));
+  col *= 1.0 - mix(0.6, 0.26, uLight) * smoothstep(-0.5, 1.15, fall);
+  col += col * 0.22 * smoothstep(0.7, -0.9, fall);
+  float sw = dot(pn, vec2(0.8, 0.6)) - (fract(uTime * 0.045 + 0.3) * 3.4 - 1.7);
+  col += col * 0.42 * exp(-sw * sw / 0.1);
+  col += (h1(gl_FragCoord.xy + fract(uTime) * 91.7) - 0.5) * mix(0.055, 0.04, uLight);   // film grain
+
+  // ---- behind the tissue: a backlight on dark, a cast shadow on light
+  vec3 rgb = col * alpha;
+  float a = alpha;
+  if (uHero > 0.5) {
+    if (uLight < 0.5) {
+      float halo = 0.2 * exp(-pow(max(rim - 0.72, 0.0) / 0.3, 2.0));
+      rgb += uCol[2] * halo * (1.0 - a); a += halo * (1.0 - a);
+    } else {
+      float ang2 = atan(p.y - uR * 0.09, p.x - uR * 0.06);
+      float rim2 = length(p - uR * vec2(0.06, 0.09)) / (uR * (0.86 + 0.28 * nz(vec2(cos(ang2), sin(ang2)) * 1.3 + 5.0)));
+      float sh = 0.2 * smoothstep(1.2, 0.55, rim2);
+      a += sh * (1.0 - a);
+    }
+    // ---- in front of the lens: a few large soft discs drifting through the shot
+    for (int k = 0; k < 5; k++) {
+      vec2 hk = h2(vec2(float(k) * 3.7 + 1.0, 4.2));
+      vec2 c = (hk - 0.5) * 2.3 * uR
+             + uR * 0.25 * vec2(sin(uTime * (0.05 + 0.04 * hk.y) + hk.x * 6.28), cos(uTime * (0.04 + 0.05 * hk.x) + hk.y * 6.28))
+             + uCam.zw * 3.0;
+      float br = uR * (0.14 + 0.16 * hk.x);
+      float dk = length(p - c) / br;
+      float disc = smoothstep(1.0, 0.82, dk) * (0.75 + 0.25 * smoothstep(0.6, 0.98, dk));
+      disc *= mix(0.055, 0.07, uLight) * (0.6 + 0.4 * sin(uTime * 0.13 + hk.x * 9.0));
+      vec3 dc = uCol[int(mod(float(k) + 2.0, 4.0))];
+      rgb = rgb * (1.0 - disc * uLight) + mix(dc, mix(dc, vec3(1.0), 0.35), uLight) * disc;
+      a = a + disc * (1.0 - a);
+    }
+  }
+  o = vec4(rgb, a);
+}`;
+
+export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'): () => void {
+  const host = canvas.parentElement as HTMLElement;
+  const gl = canvas.getContext('webgl2', { premultipliedAlpha: true, antialias: false, alpha: true });
+  let prog: WebGLProgram | null = null;
+  if (gl) {
+    const compile = (type: number, src: string) => {
+      const sh = gl.createShader(type)!;
+      gl.shaderSource(sh, src); gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) { console.warn(gl.getShaderInfoLog(sh)); return null; }
+      return sh;
+    };
+    const vs = compile(gl.VERTEX_SHADER, VERT), fs = compile(gl.FRAGMENT_SHADER, FRAG);
+    if (vs && fs) {
+      prog = gl.createProgram()!;
+      gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { console.warn(gl.getProgramInfoLog(prog)); prog = null; }
+    }
+  }
+  if (!gl || !prog) {
+    // no WebGL2: hand over to the Canvas 2D renderer on a fresh canvas
+    let stop = () => {};
+    const c2 = canvas.cloneNode(false) as HTMLCanvasElement;
+    canvas.replaceWith(c2);
+    import('./tissue2d').then((m) => { stop = m.mountTissue2d(c2, mode); });
+    return () => stop();
+  }
+
+  gl.useProgram(prog);
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'aPos');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, NOISE_N, NOISE_N, 0, gl.RED, gl.UNSIGNED_BYTE,
+    Uint8Array.from(LATTICE, (v) => Math.round(v * 255)));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+
+  const U = (n: string) => gl.getUniformLocation(prog!, n);
+  const u = {
+    res: U('uRes'), dpr: U('uDpr'), time: U('uTime'), cell: U('uCell'), R: U('uR'), light: U('uLight'),
+    hero: U('uHero'), narrow: U('uNarrow'), centre: U('uCentre'), cam: U('uCam'), th: U('uTh'),
+    col: U('uCol'), mouse: U('uMouse'), imm: U('uImm'), noise: U('uNoise'),
+  };
+  gl.uniform1i(u.noise, 0);
+
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const hero = mode === 'hero';
+  let pal = readPalette();
+  let W = 0, H = 0, dpr = 1, cx = 0, cy = 0, R = 1, cell = 30, narrow = false;
+  const th = [0.35, 0.42, 0.56];
+  let thAge = 1e9;
+  const cam = { s: 1, r: 0, dx: 0, dy: 0 };
+  const mouse = { x: 0, y: 0, on: false, k: 0, tx: 0, ty: 0 };
+  const imm = Array.from({ length: N_IMMUNE }, () => ({ x: 0, y: 0, a: 0, v: 0, ph: 0 }));
+  const immData = new Float32Array(N_IMMUNE * 3);
+  let raf = 0, last = 0, running = false, onscreen = true;
+  const t0 = performance.now();
 
   function build() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
     W = host.clientWidth; H = host.clientHeight;
     if (!W || !H) return;
+    // per-pixel lighting is the cost here, so cap the density on big hi-dpi screens
+    // (the depth of field and grain hide a slightly soft image far better than a slow one)
+    dpr = Math.max(0.75, Math.min(window.devicePixelRatio || 1, 1.5, Math.sqrt(1.0e6 / (W * H))));
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
-    glow.width = Math.max(1, Math.round(W / 8)); glow.height = Math.max(1, Math.round(H / 8));
-
-    const narrow = W < 700;
-    let inside: (x: number, y: number) => boolean;
-    let region: [number, number, number, number]; // sampling box
-    let wanted: number;
-
-    if (mode === 'hero') {
-      // Narrow screens: text on top, tissue anchored in its own area at the bottom
+    gl!.viewport(0, 0, canvas.width, canvas.height);
+    narrow = W < 700;
+    if (hero) {
+      // narrow screens: text on top, tissue anchored in its own area at the bottom
       const mid = !narrow && W < 1150;   // laptop-ish widths: keep the tissue clear of the text
       R = narrow ? Math.min(W * 0.4, 150) : Math.min(W * (mid ? 0.24 : 0.27), H * 0.4);
       cx = narrow ? W * 0.5 : W * (mid ? 0.73 : 0.68);
       cy = narrow ? H - R * 1.15 - 56 : H * 0.5;
-      // tissue outline: noisy radius so it reads as a tumour section, not a disc
-      outline = (a) => R * (0.86 + 0.28 * vnoise(Math.cos(a) * 1.3 + 5, Math.sin(a) * 1.3 + 5));
-      const rimOf = (x: number, y: number) => Math.hypot(x - cx, y - cy) / outline(Math.atan2(y - cy, x - cx));
-      inside = (x, y) => rimOf(x, y) < 1.05;
-      alive = (x, y) => rimOf(x, y) < 1.14;         // past here a cell is invisible: drop it
-      // soft edge: fully opaque inside, easing to nothing towards the rim
-      alphaAt = (x, y) => sstep((1.0 - rimOf(x, y)) / 0.5);
-      wanted = narrow ? 360 : 680;
-      cellSize = Math.sqrt((Math.PI * R * R) / wanted);
-      region = [cx - R * 1.3, cy - R * 1.3, cx + R * 1.3, cy + R * 1.3];
-      bounds = [cx - R * 1.6, cy - R * 1.6, cx + R * 1.6, cy + R * 1.6];
+      cell = R / 10.5;
     } else {
       cx = W / 2; cy = H / 2; R = Math.max(W, H);
-      outline = () => R;
-      inside = (x, y) => x > -24 && x < W + 24 && y > -24 && y < H + 24;
-      alive = (x, y) => x > -50 && x < W + 50 && y > -50 && y < H + 50;
-      alphaAt = (x, y) => {
-        // fade in from the left, and melt into the page at the top, bottom and right edges
-        const fx = sstep((x / W - (narrow ? 0.05 : 0.38)) * (narrow ? 1.6 : 2.0));
-        const fy = sstep(Math.min(y, H - y) / (H * 0.35));
-        const fr = sstep((W - x) / (W * 0.1));
-        return fx * fy * fr;
-      };
-      cellSize = narrow ? 22 : 27;
-      region = [-24, -24, W + 24, H + 24];
-      bounds = [-70, -70, W + 70, H + 70];
-      wanted = Math.ceil(((region[2] - region[0]) * (region[3] - region[1])) / (cellSize * cellSize));
+      cell = narrow ? 26 : 32;
     }
-
-    // Poisson-disc-ish sampling via rejection on a spatial hash
-    const minD = cellSize * 0.7;
-    const grid = new Map<string, number[]>();
-    const pts: { hx: number; hy: number }[] = [];
-    for (let n = 0; n < 60000 && pts.length < wanted; n++) {
-      const x = region[0] + Math.random() * (region[2] - region[0]);
-      const y = region[1] + Math.random() * (region[3] - region[1]);
-      if (!inside(x, y)) continue;
-      const gi = Math.floor(x / minD), gj = Math.floor(y / minD);
-      let ok = true;
-      for (let i = gi - 2; i <= gi + 2 && ok; i++)
-        for (let j = gj - 2; j <= gj + 2 && ok; j++) {
-          const lst = grid.get(`${i},${j}`);
-          if (!lst) continue;
-          for (const idx of lst) {
-            const p = pts[idx];
-            if ((p.hx - x) ** 2 + (p.hy - y) ** 2 < minD * minD) { ok = false; break; }
-          }
-        }
-      if (!ok) continue;
-      pts.push({ hx: x, hy: y });
-      const k = `${gi},${gj}`;
-      (grid.get(k) ?? grid.set(k, []).get(k)!).push(pts.length - 1);
+    for (const m of imm) {
+      const a = Math.random() * 6.283, d = Math.sqrt(Math.random()) * R * 0.6;
+      m.x = Math.cos(a) * d; m.y = Math.sin(a) * d; m.a = Math.random() * 6.283;
+      m.v = 6 + Math.random() * 8; m.ph = Math.random() * 6.283;
     }
-
-    cells = pts.map((p) => newCell(p.hx, p.hy, 0));
-    // settle the packing so the first frame already looks like tissue: first evenly
-    // (cells feel all their neighbours), then with each cell limited to its own reach -
-    // about the inradius of a packed cell - so the sheet neither spreads nor has holes
-    rmax = cellSize * 3;
-    for (let i = 0; i < 14; i++) relax(1);
-    rmax = cellSize * 0.555;
     retune(0, 1);
-    for (const p of cells) { p.st = stateAt(p.hx, p.hy, 0); p.c = pal.states[p.st].slice() as RGB; }
-
-    immune = mode === 'hero'
-      ? Array.from({ length: narrow ? 5 : 11 }, () => {
-          const p = cells[Math.floor(Math.random() * cells.length)];
-          return { x: p.hx, y: p.hy, a: Math.random() * 6.283, v: 7 + Math.random() * 9, ph: Math.random() * 6.283 };
-        })
-      : [];
-    // out-of-focus cells deeper in the tissue
-    bokeh = mode === 'hero'
-      ? Array.from({ length: narrow ? 7 : 14 }, () => {
-          const a = Math.random() * 6.283, d = R * (0.45 + Math.random() * 0.7);
-          return { x: cx + Math.cos(a) * d, y: cy + Math.sin(a) * d, r: R * (0.1 + Math.random() * 0.16),
-                   st: Math.floor(Math.random() * NSTATES), ph: Math.random() * 6.283, sp: 0.03 + Math.random() * 0.05 };
-        })
-      : [];
   }
 
-  /** One packing step: every cell eases towards the centre of the room it has,
-   *  where "room" is its Voronoi cell clipped to its own reach. Inside the
-   *  tissue that evens the packing out; at the edge it lets the sheet spread
-   *  only when it is being pushed from within. */
-  function relax(k: number) {
-    if (cells.length < 3) return;
-    const vor = Delaunay.from(cells, (p) => p.hx, (p) => p.hy).voronoi(bounds);
-    for (let i = 0; i < cells.length; i++) {
-      const p = cells[i];
-      const poly = vor.cellPolygon(i);
-      if (!poly) continue;
-      let a = 0, sx = 0, sy = 0, px = 0, py = 0;
-      for (let j = 0; j < poly.length; j++) {
-        let dx = poly[j][0] - p.hx, dy = poly[j][1] - p.hy;
-        const d = Math.hypot(dx, dy);
-        if (d > rmax) { dx *= rmax / d; dy *= rmax / d; }
-        if (j) { const cr = px * dy - dx * py; a += cr; sx += (px + dx) * cr; sy += (py + dy) * cr; }
-        px = dx; py = dy;
-      }
-      if (Math.abs(a) < 1e-6) continue;
-      p.hx += (sx / (3 * a)) * k;
-      p.hy += (sy / (3 * a)) * k;
+  /** Re-derive the cut points so the visible cells split by STATE_SHARES. */
+  function retune(t: number, blend: number) {
+    const f: number[] = [];
+    for (let i = 0; i < 360; i++) {
+      // deterministic scatter over the visible tissue, in tissue px (centre at 0)
+      const a = i * 2.39996, r = Math.sqrt((i + 0.5) / 360);
+      const x = hero ? Math.cos(a) * r * R * 0.85 : (narrow ? r * Math.cos(a) * 0.45 : 0.24 + r * Math.cos(a) * 0.24) * W - cam.dx;
+      const y = hero ? Math.sin(a) * r * R * 0.85 : r * Math.sin(a) * 0.5 * H;
+      f.push(field(x, y, t));
     }
+    f.sort((p, q) => p - q);
+    let cum = 0;
+    for (let i = 0; i < 3; i++) {
+      cum += STATE_SHARES[i];
+      th[i] += (f[Math.floor(cum * f.length)] - th[i]) * blend;
+    }
+  }
+
+  function render(t: number, dt: number) {
+    if (!W || !H) return;
+    if (hero) {
+      // a slow push-in and pull-back, with a little drift and roll
+      cam.s = 1.08 + 0.07 * Math.sin(t * 0.08 - 1.2);
+      cam.dx = Math.sin(t * 0.06) * R * 0.035;
+      cam.dy = Math.cos(t * 0.045) * R * 0.03;
+      cam.r = Math.sin(t * 0.037) * 0.06;
+    } else {
+      cam.dx = t * 2.2; // the strip tracks slowly sideways
+    }
+    thAge += dt;
+    if (thAge > 0.5) { retune(t, 0.2); thAge = 0; }
+
+    // the cursor's influence eases in and out, and trails the pointer a little
+    mouse.k += ((mouse.on ? 1 : 0) - mouse.k) * Math.min(1, dt * 1.6);
+    const vx = mouse.tx - cx - cam.dx, vy = mouse.ty - cy - cam.dy, cr = Math.cos(cam.r), sr = Math.sin(cam.r);
+    const mx = (vx * cr + vy * sr) / cam.s, my = (-vx * sr + vy * cr) / cam.s;
+    mouse.x += (mx - mouse.x) * Math.min(1, dt * 5); mouse.y += (my - mouse.y) * Math.min(1, dt * 5);
+
+    for (let i = 0; i < N_IMMUNE; i++) {
+      const m = imm[i];
+      const shown = hero && i < (narrow ? 5 : N_IMMUNE);
+      if (shown) {
+        m.a += (Math.random() - 0.5) * dt * 3;
+        m.x += Math.cos(m.a) * m.v * dt; m.y += Math.sin(m.a) * m.v * dt;
+        if (Math.hypot(m.x, m.y) > R * 0.62) m.a = Math.atan2(m.y, m.x) + Math.PI + (Math.random() - 0.5);
+      }
+      immData[i * 3] = m.x; immData[i * 3 + 1] = m.y; immData[i * 3 + 2] = shown ? m.ph : -100;
+    }
+
+    const g = gl!;
+    g.uniform2f(u.res, W, H); g.uniform1f(u.dpr, dpr); g.uniform1f(u.time, t);
+    g.uniform1f(u.cell, cell); g.uniform1f(u.R, R); g.uniform1f(u.light, pal.light ? 1 : 0);
+    g.uniform1f(u.hero, hero ? 1 : 0); g.uniform1f(u.narrow, narrow ? 1 : 0);
+    g.uniform2f(u.centre, cx, cy); g.uniform4f(u.cam, cam.s, cam.r, cam.dx, cam.dy);
+    g.uniform3f(u.th, th[0], th[1], th[2]);
+    g.uniform3fv(u.col, pal.states.flatMap((c) => c.map((v) => v / 255)));
+    g.uniform3f(u.mouse, mouse.x, mouse.y, mouse.k);
+    g.uniform3fv(u.imm, immData);
+    g.clearColor(0, 0, 0, 0); g.clear(g.COLOR_BUFFER_BIT);
+    g.drawArrays(g.TRIANGLES, 0, 3);
   }
 
   function frame(now: number) {
     if (!running) return;
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
-    step(dt, (now - t0) / 1000);
-    draw((now - t0) / 1000);
-    if (!reduce && onscreen && !document.hidden) raf = requestAnimationFrame(frame);
+    render((now - t0) / 1000, dt);
+    if (onscreen && !document.hidden) raf = requestAnimationFrame(frame);
     else running = false;
   }
-
-  function step(dt: number, t: number) {
-    if (!cells.length) return;
-
-    // camera: slow drift and zoom about the tissue
-    if (mode === 'hero') {
-      // a slow push-in and pull-back, with a little drift and roll
-      cam.s = 1.07 + 0.06 * Math.sin(t * 0.08 - 1.2);
-      cam.dx = Math.sin(t * 0.06) * R * 0.035;
-      cam.dy = Math.cos(t * 0.045) * R * 0.03;
-      cam.r = Math.sin(t * 0.037) * 0.05;
-    }
-    // cursor in tissue coordinates
-    const vx = mouse.x - cx - cam.dx, vy = mouse.y - cy - cam.dy, cr = Math.cos(cam.r), sr = Math.sin(cam.r);
-    const mx = (vx * cr + vy * sr) / cam.s + cx, my = (-vx * sr + vy * cr) / cam.s + cy;
-    const mr = Math.max(90, (mode === 'hero' ? R : H) * 0.28);
-
-    relax(Math.min(1, dt * 1.6));
-    thAge += dt;
-    if (thAge > 0.5) { retune(t, 0.25); thAge = 0; }
-
-    // divisions: a cell is picked, its nucleus condenses for a moment, then it splits
-    if (Math.random() < cells.length * 0.0011 * dt) {
-      const m = cells[Math.floor(Math.random() * cells.length)];
-      if (m.divT <= 0 && m.mit <= 0 && alphaAt(m.hx, m.hy) > 0.15) m.divT = 1.6;
-    }
-
-    const born: Cell[] = [];
-    for (let i = cells.length - 1; i >= 0; i--) {
-      const p = cells[i];
-      if (!alive(p.hx, p.hy)) { cells.splice(i, 1); continue; }
-
-      // the whole sheet sways together, like tissue in medium
-      p.x = p.hx + (vnoise(p.hx * 0.004 + t * 0.05, p.hy * 0.004) - 0.5) * 9;
-      p.y = p.hy + (vnoise(p.hx * 0.004, p.hy * 0.004 + t * 0.05 + 40) - 0.5) * 9;
-
-      if (p.divT > 0) {
-        p.divT -= dt;
-        p.mit = Math.min(1, p.mit + dt * 1.2);
-        if (p.divT <= 0) {
-          const a = Math.random() * Math.PI, ox = Math.cos(a) * 1.5, oy = Math.sin(a) * 1.5;
-          const d = newCell(p.hx + ox, p.hy + oy, p.st);
-          d.ov = p.ov; d.ovT = p.ovT; d.c = p.c.slice() as RGB; d.mit = 1; d.x = p.x + ox; d.y = p.y + oy;
-          p.hx -= ox; p.hy -= oy; p.mit = 1; p.divT = 0;
-          born.push(d);
-        }
-      } else if (p.mit > 0) {
-        p.mit = Math.max(0, p.mit - dt * 0.45);
-      }
-
-      // cursor perturbs cells: they hop to a different state for a while, then relax back
-      if (mouse.on && p.ovT <= 0 && Math.hypot(p.x - mx, p.y - my) < mr && Math.random() < dt * 3) {
-        p.ov = (p.st + 1 + Math.floor(Math.random() * (NSTATES - 1))) % NSTATES;
-        p.ovT = 4 + Math.random() * 4;
-      }
-      if (p.ovT > 0) { p.ovT -= dt; if (p.ovT <= 0) p.ov = -1; }
-      // otherwise state follows the slowly drifting spatial field (plasticity over time)
-      const next = p.ov >= 0 ? p.ov : stateAt(p.hx, p.hy, t);
-      if (next !== p.st) { p.st = next; p.ring = 1; }
-      if (p.ring > 0) p.ring = Math.max(0, p.ring - dt * 0.7);
-      p.c = mix(p.c, pal.states[p.st], Math.min(1, dt * 1.8));
-    }
-    if (born.length) cells.push(...born);
-
-    for (const m of immune) {
-      m.a += (Math.random() - 0.5) * dt * 3;
-      m.x += Math.cos(m.a) * m.v * dt; m.y += Math.sin(m.a) * m.v * dt;
-      const ang = Math.atan2(m.y - cy, m.x - cx);
-      if (Math.hypot(m.x - cx, m.y - cy) > outline(ang) * 0.8) m.a = ang + Math.PI + (Math.random() - 0.5);
-    }
-  }
-
-  function draw(t: number) {
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.clearRect(0, 0, W, H);
-    if (cells.length < 3) return;
-    const light = pal.light;
-
-    const hero = mode === 'hero';
-    applyCam(g);
-
-    // --- the focal plane: the tissue itself
-    const vor = Delaunay.from(cells, (p) => p.x, (p) => p.y).voronoi(bounds);
-    const reach = rmax * 1.7;
-    g.lineJoin = 'round';
-    const xs: number[] = [], ys: number[] = [];
-    for (let i = 0; i < cells.length; i++) {
-      const p = cells[i];
-      const alpha = alphaAt(p.hx, p.hy);
-      if (alpha < 0.02) continue;
-      const poly = vor.cellPolygon(i);
-      if (!poly) continue;
-
-      // membrane outline: the Voronoi cell pulled in a little (intercellular space),
-      // limited to the cell's own reach, with every corner rounded off
-      const n = poly.length - 1;
-      let rsum = 0;
-      for (let k = 0; k < n; k++) {
-        let dx = poly[k][0] - p.x, dy = poly[k][1] - p.y;
-        const d = Math.hypot(dx, dy);
-        if (d > reach) { dx *= reach / d; dy *= reach / d; }
-        xs[k] = p.x + dx * 0.93; ys[k] = p.y + dy * 0.93;
-        rsum += Math.min(d, reach);
-      }
-      const rad = rsum / n;
-      g.beginPath();
-      g.moveTo((xs[n - 1] + xs[0]) / 2, (ys[n - 1] + ys[0]) / 2);
-      for (let k = 0; k < n; k++) {
-        const k2 = (k + 1) % n;
-        g.quadraticCurveTo(xs[k], ys[k], (xs[k] + xs[k2]) / 2, (ys[k] + ys[k2]) / 2);
-      }
-      g.closePath();
-
-      const flash = Math.max(p.ring, p.mit * 0.6);
-      // cytoplasm: a domed body lit from the upper left - the same on both themes,
-      // so the dark theme shows the tissue itself and not its negative
-      const cg = g.createRadialGradient(p.x - rad * 0.35, p.y - rad * 0.4, rad * 0.1, p.x, p.y, rad * 1.25);
-      cg.addColorStop(0, rgba(mix(p.c, WHITE, light ? 0.32 : 0.14), (light ? 0.7 : 0.86) * alpha));
-      cg.addColorStop(0.55, rgba(p.c, (light ? 0.64 : 0.82) * alpha));
-      cg.addColorStop(1, rgba(mix(p.c, BLACK, light ? 0.14 : 0.5), (light ? 0.7 : 0.82) * alpha));
-      g.fillStyle = cg;
-      g.fill();
-      // membrane: a darker rim, flashing when the cell changes state
-      g.strokeStyle = rgba(mix(mix(p.c, BLACK, light ? 0.24 : 0.5), WHITE, flash * 0.7), 0.8 * alpha);
-      g.lineWidth = 1 + flash * 0.9;
-      g.stroke();
-
-      // nucleus: darker than the cytoplasm; condenses and brightens before a division
-      const nr = rad * 0.36 * p.ns * (1 - p.mit * 0.22);
-      const nxp = p.x + p.nx * rad * 0.35, nyp = p.y + p.ny * rad * 0.35;
-      g.beginPath();
-      g.ellipse(nxp, nyp, nr, nr * (0.78 + p.mit * 0.2), p.na, 0, 6.2832);
-      g.fillStyle = rgba(mix(mix(p.c, BLACK, light ? 0.45 : 0.6), WHITE, p.mit * 0.75), 0.9 * alpha);
-      g.fill();
-      // a small catch-light on the nucleus
-      g.beginPath();
-      g.arc(nxp - nr * 0.3, nyp - nr * 0.3, nr * 0.28, 0, 6.2832);
-      g.fillStyle = rgba(WHITE, (light ? 0.3 : 0.16) * alpha);
-      g.fill();
-    }
-
-    // --- lighting, painted only where there is tissue
-    const [bx0, by0, bx1, by1] = bounds;
-    g.globalCompositeOperation = 'source-atop';
-    if (hero) {
-      // key light from the upper left, falling off into shadow at the lower right
-      const kl = g.createRadialGradient(cx - R * 0.45, cy - R * 0.55, R * 0.1, cx - R * 0.2, cy - R * 0.25, R * 1.75);
-      kl.addColorStop(0, rgba(WHITE, light ? 0.2 : 0.13));
-      kl.addColorStop(0.4, rgba(WHITE, 0));
-      kl.addColorStop(0.6, rgba(BLACK, 0));
-      kl.addColorStop(1, rgba(BLACK, light ? 0.3 : 0.62));
-      g.fillStyle = kl;
-      g.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
-    }
-    {
-      // a soft band of light that sweeps slowly across the sample
-      const L = hero ? R * 3.6 : W * 1.3, w = hero ? R * 0.5 : H * 1.1;
-      const u = ((t * 0.055 + 0.35) % 1) - 0.5;
-      const sx = (hero ? cx : W / 2) + 0.8 * u * L, sy = (hero ? cy : H / 2) + 0.6 * u * L;
-      const sw = g.createLinearGradient(sx - 0.8 * w, sy - 0.6 * w, sx + 0.8 * w, sy + 0.6 * w);
-      sw.addColorStop(0, rgba(WHITE, 0)); sw.addColorStop(0.5, rgba(WHITE, light ? 0.2 : 0.11)); sw.addColorStop(1, rgba(WHITE, 0));
-      g.fillStyle = sw;
-      g.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
-    }
-    g.globalCompositeOperation = 'source-over';
-
-    // --- immune cells crawling over the section
-    for (const m of immune) {
-      const a = alphaAt(m.x, m.y);
-      if (a < 0.05) continue;
-      const wob = 1 + 0.12 * Math.sin(t * 3 + m.ph);
-      const col = light ? BLACK : WHITE;
-      const gr = g.createRadialGradient(m.x, m.y, 0, m.x, m.y, 9);
-      gr.addColorStop(0, rgba(col, (light ? 0.38 : 0.26) * a)); gr.addColorStop(1, rgba(col, 0));
-      g.fillStyle = gr;
-      g.beginPath(); g.arc(m.x, m.y, 9, 0, 6.2832); g.fill();
-      g.fillStyle = rgba(col, (light ? 0.9 : 0.8) * a);
-      g.beginPath(); g.ellipse(m.x, m.y, 3.1 * wob, 3.1 / wob, m.a, 0, 6.2832); g.fill();
-    }
-
-    // --- behind the tissue: a backlight (dark) or a cast shadow (light), then
-    // out-of-focus cells deeper in the sample, drifting with parallax
-    g.globalCompositeOperation = 'destination-over';
-    if (hero) {
-      const ox = light ? R * 0.07 : 0, oy = light ? R * 0.1 : 0;
-      const bl = g.createRadialGradient(cx + ox, cy + oy, R * 0.55, cx + ox, cy + oy, R * 1.3);
-      const bc = light ? BLACK : pal.states[2];
-      bl.addColorStop(0, rgba(bc, light ? 0.16 : 0.22)); bl.addColorStop(1, rgba(bc, 0));
-      g.fillStyle = bl;
-      g.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
-    }
-    for (let i = 0; i < bokeh.length; i++) {
-      const b = bokeh[i];
-      if (i % 3 === 0) continue; // every third one floats in front instead (below)
-      const px = b.x + Math.sin(t * b.sp + b.ph) * R * 0.05 - cam.dx * 1.5;
-      const py = b.y + Math.cos(t * b.sp * 0.8 + b.ph) * R * 0.05 - cam.dy * 1.5;
-      const col = pal.states[b.st];
-      const a = (light ? 0.1 : 0.12) * (0.7 + 0.3 * Math.sin(t * 0.2 + b.ph));
-      const gr = g.createRadialGradient(px, py, 0, px, py, b.r);
-      gr.addColorStop(0, rgba(col, a)); gr.addColorStop(0.55, rgba(col, a * 0.6)); gr.addColorStop(1, rgba(col, 0));
-      g.fillStyle = gr;
-      g.beginPath(); g.arc(px, py, b.r, 0, 6.2832); g.fill();
-    }
-    g.globalCompositeOperation = 'source-over';
-
-    // --- in front of the focal plane: a few large, very soft discs passing the lens
-    for (let i = 0; i < bokeh.length; i += 3) {
-      const b = bokeh[i];
-      const px = b.x + Math.sin(t * b.sp * 1.6 + b.ph) * R * 0.22 + cam.dx * 3;
-      const py = b.y + Math.cos(t * b.sp * 1.3 + b.ph) * R * 0.16 + cam.dy * 3;
-      const col = light ? mix(pal.states[b.st], WHITE, 0.3) : pal.states[b.st];
-      const a = (light ? 0.13 : 0.1) * (0.6 + 0.4 * Math.sin(t * 0.15 + b.ph));
-      const r = b.r * 1.5;
-      const gr = g.createRadialGradient(px, py, 0, px, py, r);
-      gr.addColorStop(0, rgba(col, a * 0.8)); gr.addColorStop(0.8, rgba(col, a)); gr.addColorStop(1, rgba(col, 0));
-      g.fillStyle = gr;
-      g.beginPath(); g.arc(px, py, r, 0, 6.2832); g.fill();
-    }
-
-    // --- glow: a faint bloom, as light scatters in the sample (dark backgrounds only).
-    // Painted as a tiny light map of the cells and stretched over the frame, which
-    // blurs it for free - far cheaper than blurring the frame itself.
-    if (!light && gg) {
-      const q = glow.width / W;
-      gg.setTransform(1, 0, 0, 1, 0, 0);
-      gg.clearRect(0, 0, glow.width, glow.height);
-      gg.setTransform(q, 0, 0, q, 0, 0);
-      applyCam(gg);
-      const gr = cellSize * 0.5;
-      for (const p of cells) {
-        const alpha = alphaAt(p.hx, p.hy);
-        if (alpha < 0.05) continue;
-        gg.fillStyle = rgba(mix(p.c, WHITE, p.mit * 0.6), (0.5 + p.mit * 0.5) * alpha);
-        gg.beginPath(); gg.arc(p.x, p.y, gr * (1 + p.mit * 0.5), 0, 6.2832); gg.fill();
-      }
-      g.setTransform(dpr, 0, 0, dpr, 0, 0);
-      g.globalCompositeOperation = 'lighter';
-      g.globalAlpha = 0.13;
-      g.imageSmoothingEnabled = true;
-      g.drawImage(glow, 0, 0, W, H);
-      g.globalAlpha = 1;
-      g.globalCompositeOperation = 'source-over';
-    }
-  }
-
   function start() {
     if (running || reduce) return;
     running = true; last = performance.now();
     raf = requestAnimationFrame(frame);
   }
-  const still = () => { step(0, 0); draw(0); };
+  const still = () => render(20, 0);
 
   // ---- wiring ----
   const onMove = (e: PointerEvent) => {
     const r = canvas.getBoundingClientRect();
-    mouse.x = e.clientX - r.left; mouse.y = e.clientY - r.top; mouse.on = true;
+    mouse.tx = e.clientX - r.left; mouse.ty = e.clientY - r.top; mouse.on = true;
   };
   const onLeave = () => { mouse.on = false; };
   const ro = new ResizeObserver(() => {
@@ -560,7 +492,6 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
   ro.observe(host);
   io.observe(host);
 
-  t0 = performance.now();
   build();
   if (reduce) still();
   else {

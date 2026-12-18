@@ -6,6 +6,10 @@ export default defineConfig({
   site: 'https://cenk-celik.github.io',
   integrations: [sitemap()],
   trailingSlash: 'ignore',
+  // the Software page was renamed Methods: keep old links working
+  redirects: {
+    '/software': '/methods',
+  },
   build: {
     format: 'directory',
   },
