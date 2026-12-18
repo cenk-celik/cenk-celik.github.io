@@ -50,7 +50,7 @@ export const site = {
     { label: 'Research', href: '/research' },
     { label: 'Publications', href: '/publications' },
     { label: 'Teaching', href: '/teaching' },
-    { label: 'Software', href: '/software' },
+    { label: 'Methods', href: '/methods' },
     { label: 'News', href: '/news' },
   ],
 
