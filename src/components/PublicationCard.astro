@@ -4,9 +4,11 @@ import type { Publication } from '../lib/content';
 interface Props {
   pub: Publication;
   compact?: boolean;
+  /** Hide the year column, for lists already grouped under year headings. */
+  hideYear?: boolean;
 }
 
-const { pub, compact = false } = Astro.props;
+const { pub, compact = false, hideYear = false } = Astro.props;
 
 const typeLabel: Record<Publication['type'], string> = {
   journal: 'Journal article',
@@ -18,8 +20,8 @@ const typeLabel: Record<Publication['type'], string> = {
 };
 ---
 
-<article class:list={['pub-card', { compact }]}>
-  <div class="pub-year" aria-hidden="true">{pub.year}</div>
+<article class:list={['pub-card', { compact, 'no-year': hideYear }]}>
+  {!hideYear && <div class="pub-year" aria-hidden="true">{pub.year}</div>}
   <div class="pub-body">
     <h3 class="pub-title">
       <a href={pub.url} target="_blank" rel="noopener noreferrer">{pub.title}</a>
@@ -58,6 +60,10 @@ const typeLabel: Record<Publication['type'], string> = {
     grid-template-columns: 4.5rem 1fr;
     gap: var(--space-5);
     padding-block: var(--space-6);
+  }
+
+  .pub-card.no-year {
+    grid-template-columns: 1fr;
   }
 
   .pub-card + .pub-card {

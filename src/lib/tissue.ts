@@ -126,7 +126,10 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
   let alive: (x: number, y: number) => boolean = () => true;
   let bounds: [number, number, number, number] = [0, 0, 1, 1];
   const mouse = { x: -1e4, y: -1e4, on: false };
-  const cam = { s: 1, dx: 0, dy: 0 };
+  const cam = { s: 1, dx: 0, dy: 0, r: 0 };
+  const applyCam = (c: CanvasRenderingContext2D) => {
+    c.translate(cx + cam.dx, cy + cam.dy); c.rotate(cam.r); c.scale(cam.s, cam.s); c.translate(-cx, -cy);
+  };
 
   let raf = 0, last = 0, t0 = 0, running = false, onscreen = true;
   let th = [0.35, 0.42, 0.56], thAge = 1e9;
@@ -290,12 +293,15 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
 
     // camera: slow drift and zoom about the tissue
     if (mode === 'hero') {
-      cam.s = 1.025 + 0.025 * Math.sin(t * 0.11);
-      cam.dx = Math.sin(t * 0.07) * R * 0.02;
-      cam.dy = Math.cos(t * 0.05) * R * 0.02;
+      // a slow push-in and pull-back, with a little drift and roll
+      cam.s = 1.07 + 0.06 * Math.sin(t * 0.08 - 1.2);
+      cam.dx = Math.sin(t * 0.06) * R * 0.035;
+      cam.dy = Math.cos(t * 0.045) * R * 0.03;
+      cam.r = Math.sin(t * 0.037) * 0.05;
     }
     // cursor in tissue coordinates
-    const mx = (mouse.x - cx - cam.dx) / cam.s + cx, my = (mouse.y - cy - cam.dy) / cam.s + cy;
+    const vx = mouse.x - cx - cam.dx, vy = mouse.y - cy - cam.dy, cr = Math.cos(cam.r), sr = Math.sin(cam.r);
+    const mx = (vx * cr + vy * sr) / cam.s + cx, my = (-vx * sr + vy * cr) / cam.s + cy;
     const mr = Math.max(90, (mode === 'hero' ? R : H) * 0.28);
 
     relax(Math.min(1, dt * 1.6));
@@ -359,20 +365,8 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
     if (cells.length < 3) return;
     const light = pal.light;
 
-    // camera
-    g.translate(cx + cam.dx, cy + cam.dy); g.scale(cam.s, cam.s); g.translate(-cx, -cy);
-
-    // --- depth: out-of-focus cells behind the focal plane, drifting with parallax
-    for (const b of bokeh) {
-      const bx = b.x + Math.sin(t * b.sp + b.ph) * R * 0.05 - cam.dx * 1.5;
-      const by = b.y + Math.cos(t * b.sp * 0.8 + b.ph) * R * 0.05 - cam.dy * 1.5;
-      const col = pal.states[b.st];
-      const a = (light ? 0.1 : 0.13) * (0.7 + 0.3 * Math.sin(t * 0.2 + b.ph));
-      const gr = g.createRadialGradient(bx, by, 0, bx, by, b.r);
-      gr.addColorStop(0, rgba(col, a)); gr.addColorStop(0.55, rgba(col, a * 0.6)); gr.addColorStop(1, rgba(col, 0));
-      g.fillStyle = gr;
-      g.beginPath(); g.arc(bx, by, b.r, 0, 6.2832); g.fill();
-    }
+    const hero = mode === 'hero';
+    applyCam(g);
 
     // --- the focal plane: the tissue itself
     const vor = Delaunay.from(cells, (p) => p.x, (p) => p.y).voronoi(bounds);
@@ -407,25 +401,57 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
       g.closePath();
 
       const flash = Math.max(p.ring, p.mit * 0.6);
-      // cytoplasm
-      g.fillStyle = rgba(p.c, (light ? 0.5 : 0.46) * alpha);
+      // cytoplasm: a domed body lit from the upper left - the same on both themes,
+      // so the dark theme shows the tissue itself and not its negative
+      const cg = g.createRadialGradient(p.x - rad * 0.35, p.y - rad * 0.4, rad * 0.1, p.x, p.y, rad * 1.25);
+      cg.addColorStop(0, rgba(mix(p.c, WHITE, light ? 0.32 : 0.14), (light ? 0.7 : 0.86) * alpha));
+      cg.addColorStop(0.55, rgba(p.c, (light ? 0.64 : 0.82) * alpha));
+      cg.addColorStop(1, rgba(mix(p.c, BLACK, light ? 0.14 : 0.5), (light ? 0.7 : 0.82) * alpha));
+      g.fillStyle = cg;
       g.fill();
-      // membrane
-      g.strokeStyle = rgba(mix(p.c, light ? BLACK : WHITE, light ? 0.18 - flash * 0.1 : 0.06 + flash * 0.5),
-                           (light ? 0.75 : 0.7) * alpha);
-      g.lineWidth = 1.1 + flash * 0.9;
+      // membrane: a darker rim, flashing when the cell changes state
+      g.strokeStyle = rgba(mix(mix(p.c, BLACK, light ? 0.24 : 0.5), WHITE, flash * 0.7), 0.8 * alpha);
+      g.lineWidth = 1 + flash * 0.9;
       g.stroke();
 
-      // nucleus: condenses and brightens before a division
+      // nucleus: darker than the cytoplasm; condenses and brightens before a division
       const nr = rad * 0.36 * p.ns * (1 - p.mit * 0.22);
       const nxp = p.x + p.nx * rad * 0.35, nyp = p.y + p.ny * rad * 0.35;
       g.beginPath();
       g.ellipse(nxp, nyp, nr, nr * (0.78 + p.mit * 0.2), p.na, 0, 6.2832);
-      g.fillStyle = light
-        ? rgba(mix(mix(p.c, BLACK, 0.42), WHITE, p.mit * 0.25), (0.82 + p.mit * 0.15) * alpha)
-        : rgba(mix(p.c, WHITE, 0.22 + p.mit * 0.6), (0.7 + p.mit * 0.3) * alpha);
+      g.fillStyle = rgba(mix(mix(p.c, BLACK, light ? 0.45 : 0.6), WHITE, p.mit * 0.75), 0.9 * alpha);
+      g.fill();
+      // a small catch-light on the nucleus
+      g.beginPath();
+      g.arc(nxp - nr * 0.3, nyp - nr * 0.3, nr * 0.28, 0, 6.2832);
+      g.fillStyle = rgba(WHITE, (light ? 0.3 : 0.16) * alpha);
       g.fill();
     }
+
+    // --- lighting, painted only where there is tissue
+    const [bx0, by0, bx1, by1] = bounds;
+    g.globalCompositeOperation = 'source-atop';
+    if (hero) {
+      // key light from the upper left, falling off into shadow at the lower right
+      const kl = g.createRadialGradient(cx - R * 0.45, cy - R * 0.55, R * 0.1, cx - R * 0.2, cy - R * 0.25, R * 1.75);
+      kl.addColorStop(0, rgba(WHITE, light ? 0.2 : 0.13));
+      kl.addColorStop(0.4, rgba(WHITE, 0));
+      kl.addColorStop(0.6, rgba(BLACK, 0));
+      kl.addColorStop(1, rgba(BLACK, light ? 0.3 : 0.62));
+      g.fillStyle = kl;
+      g.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
+    }
+    {
+      // a soft band of light that sweeps slowly across the sample
+      const L = hero ? R * 3.6 : W * 1.3, w = hero ? R * 0.5 : H * 1.1;
+      const u = ((t * 0.055 + 0.35) % 1) - 0.5;
+      const sx = (hero ? cx : W / 2) + 0.8 * u * L, sy = (hero ? cy : H / 2) + 0.6 * u * L;
+      const sw = g.createLinearGradient(sx - 0.8 * w, sy - 0.6 * w, sx + 0.8 * w, sy + 0.6 * w);
+      sw.addColorStop(0, rgba(WHITE, 0)); sw.addColorStop(0.5, rgba(WHITE, light ? 0.2 : 0.11)); sw.addColorStop(1, rgba(WHITE, 0));
+      g.fillStyle = sw;
+      g.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
+    }
+    g.globalCompositeOperation = 'source-over';
 
     // --- immune cells crawling over the section
     for (const m of immune) {
@@ -434,14 +460,53 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
       const wob = 1 + 0.12 * Math.sin(t * 3 + m.ph);
       const col = light ? BLACK : WHITE;
       const gr = g.createRadialGradient(m.x, m.y, 0, m.x, m.y, 9);
-      gr.addColorStop(0, rgba(col, 0.38 * a)); gr.addColorStop(1, rgba(col, 0));
+      gr.addColorStop(0, rgba(col, (light ? 0.38 : 0.26) * a)); gr.addColorStop(1, rgba(col, 0));
       g.fillStyle = gr;
       g.beginPath(); g.arc(m.x, m.y, 9, 0, 6.2832); g.fill();
-      g.fillStyle = rgba(col, 0.9 * a);
+      g.fillStyle = rgba(col, (light ? 0.9 : 0.8) * a);
       g.beginPath(); g.ellipse(m.x, m.y, 3.1 * wob, 3.1 / wob, m.a, 0, 6.2832); g.fill();
     }
 
-    // --- glow: a soft bloom, as light scatters in the sample (dark backgrounds only).
+    // --- behind the tissue: a backlight (dark) or a cast shadow (light), then
+    // out-of-focus cells deeper in the sample, drifting with parallax
+    g.globalCompositeOperation = 'destination-over';
+    if (hero) {
+      const ox = light ? R * 0.07 : 0, oy = light ? R * 0.1 : 0;
+      const bl = g.createRadialGradient(cx + ox, cy + oy, R * 0.55, cx + ox, cy + oy, R * 1.3);
+      const bc = light ? BLACK : pal.states[2];
+      bl.addColorStop(0, rgba(bc, light ? 0.16 : 0.22)); bl.addColorStop(1, rgba(bc, 0));
+      g.fillStyle = bl;
+      g.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
+    }
+    for (let i = 0; i < bokeh.length; i++) {
+      const b = bokeh[i];
+      if (i % 3 === 0) continue; // every third one floats in front instead (below)
+      const px = b.x + Math.sin(t * b.sp + b.ph) * R * 0.05 - cam.dx * 1.5;
+      const py = b.y + Math.cos(t * b.sp * 0.8 + b.ph) * R * 0.05 - cam.dy * 1.5;
+      const col = pal.states[b.st];
+      const a = (light ? 0.1 : 0.12) * (0.7 + 0.3 * Math.sin(t * 0.2 + b.ph));
+      const gr = g.createRadialGradient(px, py, 0, px, py, b.r);
+      gr.addColorStop(0, rgba(col, a)); gr.addColorStop(0.55, rgba(col, a * 0.6)); gr.addColorStop(1, rgba(col, 0));
+      g.fillStyle = gr;
+      g.beginPath(); g.arc(px, py, b.r, 0, 6.2832); g.fill();
+    }
+    g.globalCompositeOperation = 'source-over';
+
+    // --- in front of the focal plane: a few large, very soft discs passing the lens
+    for (let i = 0; i < bokeh.length; i += 3) {
+      const b = bokeh[i];
+      const px = b.x + Math.sin(t * b.sp * 1.6 + b.ph) * R * 0.22 + cam.dx * 3;
+      const py = b.y + Math.cos(t * b.sp * 1.3 + b.ph) * R * 0.16 + cam.dy * 3;
+      const col = light ? mix(pal.states[b.st], WHITE, 0.3) : pal.states[b.st];
+      const a = (light ? 0.13 : 0.1) * (0.6 + 0.4 * Math.sin(t * 0.15 + b.ph));
+      const r = b.r * 1.5;
+      const gr = g.createRadialGradient(px, py, 0, px, py, r);
+      gr.addColorStop(0, rgba(col, a * 0.8)); gr.addColorStop(0.8, rgba(col, a)); gr.addColorStop(1, rgba(col, 0));
+      g.fillStyle = gr;
+      g.beginPath(); g.arc(px, py, r, 0, 6.2832); g.fill();
+    }
+
+    // --- glow: a faint bloom, as light scatters in the sample (dark backgrounds only).
     // Painted as a tiny light map of the cells and stretched over the frame, which
     // blurs it for free - far cheaper than blurring the frame itself.
     if (!light && gg) {
@@ -449,7 +514,7 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
       gg.setTransform(1, 0, 0, 1, 0, 0);
       gg.clearRect(0, 0, glow.width, glow.height);
       gg.setTransform(q, 0, 0, q, 0, 0);
-      gg.translate(cx + cam.dx, cy + cam.dy); gg.scale(cam.s, cam.s); gg.translate(-cx, -cy);
+      applyCam(gg);
       const gr = cellSize * 0.5;
       for (const p of cells) {
         const alpha = alphaAt(p.hx, p.hy);
@@ -459,7 +524,7 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
       }
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
       g.globalCompositeOperation = 'lighter';
-      g.globalAlpha = 0.28;
+      g.globalAlpha = 0.13;
       g.imageSmoothingEnabled = true;
       g.drawImage(glow, 0, 0, W, H);
       g.globalAlpha = 1;
@@ -497,7 +562,17 @@ export function mountTissue(canvas: HTMLCanvasElement, mode: TissueMode = 'hero'
 
   t0 = performance.now();
   build();
-  if (reduce) still(); else start();
+  if (reduce) still();
+  else {
+    // opening shot: the sample comes into focus
+    canvas.style.filter = 'blur(14px)'; canvas.style.opacity = '0';
+    start();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      canvas.style.transition = 'filter 2.4s cubic-bezier(.2,.7,.2,1), opacity 1.4s ease';
+      canvas.style.filter = 'blur(0px)'; canvas.style.opacity = '';
+      setTimeout(() => { canvas.style.transition = ''; canvas.style.filter = ''; }, 2600);
+    }));
+  }
 
   return () => {
     running = false; cancelAnimationFrame(raf);

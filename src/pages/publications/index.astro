@@ -5,6 +5,11 @@ import PublicationCard from '../../components/PublicationCard.astro';
 import { getPublications } from '../../lib/content';
 
 const publications = getPublications().filter((pub) => pub.type !== 'abstract' && pub.type !== 'protocol');
+
+// one heading per year, newest first, keeping the list's own order within a year
+const byYear = new Map<number, typeof publications>();
+for (const pub of publications) byYear.set(pub.year, [...(byYear.get(pub.year) ?? []), pub]);
+const years = [...byYear.keys()].sort((a, b) => b - a);
 ---
 
 <BaseLayout title="Publications" description="Journal articles, reviews, book chapters and preprints, sorted by year.">
@@ -21,9 +26,16 @@ const publications = getPublications().filter((pub) => pub.type !== 'abstract' &
         </a>
       </p>
 
-      <div class="pub-list">
-        {publications.map((pub) => <PublicationCard pub={pub} />)}
-      </div>
+      {
+        years.map((year) => (
+          <section class="pub-year-group" aria-labelledby={`year-${year}`}>
+            <h2 class="pub-year-heading" id={`year-${year}`}>{year}</h2>
+            <div class="pub-list">
+              {byYear.get(year)!.map((pub) => <PublicationCard pub={pub} hideYear />)}
+            </div>
+          </section>
+        ))
+      }
     </div>
   </section>
 </BaseLayout>
@@ -43,5 +55,24 @@ const publications = getPublications().filter((pub) => pub.type !== 'abstract' &
 
   .scholar-link a:hover {
     text-decoration: underline;
+  }
+
+  /* a year heading, then that year's papers beneath it */
+  .pub-year-group {
+    padding: 0;
+  }
+
+  .pub-year-group + .pub-year-group {
+    margin-top: var(--space-7);
+  }
+
+  .pub-year-heading {
+    font-family: var(--font-serif);
+    font-size: var(--step-3);
+    font-weight: 400;
+    color: var(--color-accent);
+    margin: 0;
+    padding-bottom: var(--space-3);
+    border-bottom: var(--border-width) solid var(--color-border);
   }
 </style>
